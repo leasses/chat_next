@@ -1,77 +1,75 @@
 /**
- * 流式加密增量同步引擎。
+ * 同步引擎：服务端权威的密文增量同步。
  *
- * 明文由 IndexedDB 维护，引擎只做四件事：加密 → diff → 校验 → 同步。
+ * 模型：
+ *   服务端存完整密文（file 字段）+ crc + size；客户端发 diff（off + 密文片段），
+ *   服务端 hook 按 off 拼接 prefix=旧密文[0,off) 后 concat(diff)，校验 new_crc 落库。
+ *   本地持有同一份密文基线（db.base），因此 pushOne 只需算 diff、pullOne 只需拉尾部。
  *
- * 发送端：
- *   1. 会话落盘时重算完整密文（确定性流密码，同 offset 同密文）
- *   2. 与本地密文基线逐字节比较，找到第一个差异 offset
- *   3. 从 off 开始截取新密文作为 diff，附上合并后的 CRC32 与总长度
- *   4. 上传 {cid, ts, off, diff, crc, len}，更新本地基线
- *
- * 接收端（Realtime 推送 + 首屏拉取）：
- *   1. 收到 diff，按 ts 排序，丢弃 ≤ 本地 ts 的过期/乱序记录
- *   2. 本地密文 = baseline.slice(0, off) + diff
- *   3. 校验长度与 CRC32
- *   4. 通过则解密 → 落 IndexedDB + 更新基线 → 通知 UI
- *
- * 冲突：CRC 失败、长度不匹配、off 超出本地长度 → 丢弃该 diff，向服务器请求全量。
- *
- * 只有「激活」的会话（用户在里面发过消息）才同步；导入的历史包永久留在本地。
+ * 不变量（见企划书）：
+ *   - 服务器权威，冲突不合并；409 后 pullOne 以服务端为准。
+ *   - 本地永远明文，加密只在 Worker 里做。
+ *   - 有对话才同步，导入的会话只躺在 IndexedDB。
+ *   - CRC 一律指密文 CRC32（number）。
+ *   - off 每次实算，无快路径。
+ *   - 懒加载：启动只拉摘要。
+ *   - 轮询仅在 SSE 断开时运行，5s 一次，pullOne 串行 await。
+ *   - 认证完全交给 PocketBase 内置 token；tokenKey 轮换 = 旧 token 全链路立即失效。
+ *   - 改密后服务端清空该用户全部 conversations；客户端清空 base，sessions 保留。
+ *   - 加密确定性流式；Range 拉取后必须先拼接前缀再解密。
+ *   - cid 不建唯一索引，record 标识用 PB 内置 id，cid 只做 filter。
  */
 import {
-  decryptBytes,
-  encryptBytes,
-  encode,
-  decode,
-  fromBase64,
-  toBase64,
-  crc32,
-  diffOffset,
-  deriveConversationKey,
-  serializeForSync,
-  deserializeForSync,
-} from './streamcipher.js'
+  computeDiff,
+  decryptCipher,
+  initWorker,
+  resetWorker,
+} from './syncWorker.js'
+import { serializeForSync, toBase64 } from './streamcipher.js'
 import * as db from '../services/chat/db.js'
 import {
-  wipeServerData,
-  listConversations,
-  upsertConversation,
-  deleteConversationByCid,
-  createDiff,
-  listAllDiffs,
-  deleteDiffsByCid,
+  createConversation,
+  deleteConversation,
+  downloadCipher,
+  findConversationByCid,
+  isUnauthorized,
+  listConversationSummaries,
   pb,
-  currentUser,
-  type DiffRecord,
-  fromDeltaFrom,
+  updateConversation,
+  wipeServerData,
+  type ConvSummary,
 } from './pb.js'
 import { setSyncHooks, clearSyncHooks } from '../services/chat/syncHooks.js'
 import type { Session } from '../services/chat/types.js'
 
 /** 推送节流：用户连续输入时合并成一次上传 */
 const PUSH_DELAY = 1200
-/** 首屏兜底轮询：Realtime 断线时仍能收敛；连上后自动退化为低频 */
-const POLL_INTERVAL = 30_000
-/** 会话列表摘要的刷新间隔（有新 diff 时才真正刷新） */
-const CURSOR_PREFIX = 'chat-demo:diffs-cursor:'
+/** 仅 SSE 断开时轮询；5s 一次 */
+const POLL_INTERVAL = 5_000
 
 let userId: string | null = null
+let unlocked = false
+/** 主密钥（会话加解密在 Worker 里做；secretSync 复用同一把做 AES-GCM） */
 let masterKey: CryptoKey | null = null
 let pushTimer: ReturnType<typeof setTimeout> | null = null
 let pollTimer: ReturnType<typeof setInterval> | null = null
-let visHandler: (() => void) | null = null
 let unsubscribers: (() => void)[] = []
 let flushing = false
 let realtimeConnected = false
-/** 每个会话的派生密钥缓存（解锁期间有效，锁定即清空） */
-const convKeys = new Map<string, CryptoKey>()
+/** 启动/刷新拉摘要、轮询比对期间为 true → UI「会话同步中...」 */
+let summarySyncing = false
+/** 每个会话 push/pull 期间为 true → UI「当前会话同步中」 */
+const sessionSyncing = new Set<string>()
 /** 待推送：cid -> 计划推送时间 */
 let outbox = new Map<string, number>()
 /** 本次解锁期间被激活（用户发过消息）的会话 */
 const activated = new Set<string>()
 /** 会话推送连续失败次数，用于退避 */
 const pushFailures = new Map<string, number>()
+/** 同一 cid 的 pull 串行化，避免并发破坏 base */
+const pullChains = new Map<string, Promise<void>>()
+/** 正在 push 的会话：此期间忽略 realtime 触发的 pull（以本地为准） */
+const pushing = new Set<string>()
 
 const listeners = new Set<() => void>()
 
@@ -92,54 +90,63 @@ const notify = () => {
   }
 }
 
-/** 当前解锁密钥（仅内存；secretSync 等模块复用） */
-export function getKey(): CryptoKey | null {
-  return masterKey
-}
-
-// ---------- 会话密钥 ----------
-
-async function keyFor(cid: string): Promise<CryptoKey> {
-  if (!masterKey) {
-    throw new Error('sync locked')
-  }
-  const cached = convKeys.get(cid)
-  if (cached) {
-    return cached
-  }
-  const key = await deriveConversationKey(masterKey, cid)
-  convKeys.set(cid, key)
-  return key
-}
-
-// ---------- 游标 ----------
-
-const cursorKey = (uid: string) => CURSOR_PREFIX + uid
-const loadCursor = (uid: string): number => {
-  try {
-    return Number(localStorage.getItem(cursorKey(uid)) ?? 0) || 0
-  } catch {
-    return 0
+const syncStateListeners = new Set<() => void>()
+/** 订阅同步状态变化（UI 角标用） */
+export function onSyncStateChange(cb: () => void): () => void {
+  syncStateListeners.add(cb)
+  return () => {
+    syncStateListeners.delete(cb)
   }
 }
-const saveCursor = (uid: string, value: number) => {
-  try {
-    localStorage.setItem(cursorKey(uid), String(value))
-  } catch {
-    // 存储不可用时下次全量
+const notifyState = () => {
+  for (const cb of syncStateListeners) {
+    try {
+      cb()
+    } catch {
+      // ignore
+    }
   }
 }
-let cursor = 0
+
+const setSummarySyncing = (value: boolean) => {
+  if (summarySyncing !== value) {
+    summarySyncing = value
+    notifyState()
+  }
+}
+
+const setSessionSyncing = (cid: string, value: boolean) => {
+  const had = sessionSyncing.has(cid)
+  if (value && !had) {
+    sessionSyncing.add(cid)
+    notifyState()
+  } else if (!value && had) {
+    sessionSyncing.delete(cid)
+    notifyState()
+  }
+}
+
+/** UI 读取的同步状态快照 */
+export const syncState = {
+  get summarySyncing(): boolean {
+    return summarySyncing
+  },
+  get realtime(): boolean {
+    return realtimeConnected
+  },
+  get pending(): number {
+    return outbox.size
+  },
+  isSessionSyncing(cid: string): boolean {
+    return sessionSyncing.has(cid)
+  },
+}
 
 // ---------- 推送 ----------
 
-/**
- * 本地落盘后调用。只有激活的会话才会走到这里（由 store 在「首次发送」后激活）。
- * 未激活或未解锁时静默忽略。
- */
+/** 本地落盘后调用。只有激活的会话才会走到这里（store 在「首次发送」后激活）。 */
 export function enqueueSession(cid: string): void {
-  // eslint-disable-next-line no-console
-  if (!userId || !masterKey) {
+  if (!userId || !unlocked) {
     return
   }
   outbox.set(cid, Date.now())
@@ -167,10 +174,9 @@ function schedulePush(): void {
 
 const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
 
-/** 推送队列：逐会话算密文 → diff → 上传 */
+/** 推送队列：逐会话算 diff → 上传 */
 export async function flushOutbox(): Promise<void> {
-  // eslint-disable-next-line no-console
-  if (flushing || !userId || !masterKey || !visible()) {
+  if (flushing || !userId || !unlocked || !visible()) {
     return
   }
   flushing = true
@@ -183,14 +189,12 @@ export async function flushOutbox(): Promise<void> {
       } catch (error) {
         // eslint-disable-next-line no-console
         console.error('[sync] push failed', cid, error)
-        // 失败重试一次即可，避免持续失败时「待上传」永远不消失且疯狂请求
         const attempts = (pushFailures.get(cid) ?? 0) + 1
         pushFailures.set(cid, attempts)
         if (attempts <= 2) {
           outbox.set(cid, Date.now())
           retry = true
         } else {
-          // 放弃本轮，交给下一次编辑或重连时再试
           pushFailures.delete(cid)
         }
       }
@@ -204,10 +208,14 @@ export async function flushOutbox(): Promise<void> {
 }
 
 /**
- * 推送一个会话：首次（无基线）上传全量密文，之后只上传增量。
- * 这是唯一的写入路径——activateSession 只做标记与入队，不直接上传。
+ * 推送一个会话（企划书第五节）：
+ *   1. sessionSyncing[cid]=true
+ *   2. base = db.base.get(cid)；baseCrc = base?.crc ?? 0；recordId = base?.recordId
+ *   3. Worker 实算 {off, diffCipher, newCrc, diffCrc}
+ *   4. recordId 存在 → PATCH；否则 → POST
+ *   5. 200 → 更新 base；401 → logout；409 → pullOne；400 → 重试一次
  */
-async function pushOne(cid: string): Promise<void> {
+async function pushOne(cid: string, isRetry = false): Promise<void> {
   const current = userId
   if (!current) {
     return
@@ -221,368 +229,318 @@ async function pushOne(cid: string): Promise<void> {
     return
   }
 
-  const baseline = await db.loadBaseline(cid)
+  const base = await db.loadBase(cid)
   // 没有基线且从未被激活 → 不参与同步
-  if (!baseline && !activated.has(cid)) {
+  if (!base && !activated.has(cid)) {
     return
   }
 
-  const key = await keyFor(cid)
-  const cipher = await encryptBytes(
-    key,
-    encode(serializeForSync(session as unknown as Record<string, unknown>))
-  )
-  const crc = crc32(cipher)
+  setSessionSyncing(cid, true)
+  pushing.add(cid)
+  try {
+    const plain = serializeForSync(session as unknown as Record<string, unknown>)
+    const baseCrc = base?.crc ?? 0
+    const recordId = base?.recordId ?? null
+    const diff = await computeDiff(cid, plain, base?.cipher)
 
-  if (!baseline) {
-    // 首次：上传全量密文，作为后续增量与其它设备兜底重建的起点
-    const ts = Date.now()
-    await upsertConversation(current, cid, toBase64(cipher), ts)
-    await db.saveBaseline({ id: cid, cipher, ts, crc })
-    pushFailures.delete(cid)
-    return
-  }
-
-  const off = diffOffset(baseline.cipher, cipher)
-  if (off === -1) {
-    // 密文未变（例如只动了 UI 状态），不需要上传
-    return
-  }
-
-  // 时间戳严格递增，接收端据此丢弃乱序或过期记录
-  const ts = Math.max(Date.now(), baseline.ts + 1)
-  await createDiff({
-    userId: current,
-    cid,
-    ts,
-    off,
-    diff: toBase64(cipher.subarray(off)),
-    crc,
-    len: cipher.length,
-  })
-  await db.saveBaseline({ id: cid, cipher, ts, crc })
-  pushFailures.delete(cid)
-}
-
-// ---------- 应用变更 ----------
-
-/**
- * 把一串 diff 应用到某个会话上。
- * 返回 true 表示本地数据已更新。
- */
-async function applyDiffs(cid: string, records: DiffRecord[]): Promise<boolean> {
-  // eslint-disable-next-line no-console
-  if (records.length === 0) {
-    return false
-  }
-  const baseline = await db.loadBaseline(cid)
-  const base = baseline?.cipher ?? new Uint8Array(0)
-  // eslint-disable-next-line no-console
-  let current = base
-  let ts = baseline?.ts ?? 0
-
-  for (const record of records) {
-    if (record.ts <= ts) {
-      continue // 过期或乱序
+    const payload = {
+      cid,
+      baseCrc,
+      off: diff.off,
+      diffCipher: toBase64(diff.diffCipher),
+      diffCrc: diff.diffCrc,
+      newCrc: diff.newCrc,
+      title: session.title || '',
     }
-    const diff = fromBase64(record.diff)
-    const off = fromDeltaFrom(record.delta_from)
-    // off 必须落在本地长度内，否则说明本地落后太多，需要全量
-    if (off < 0 || off > current.length) {
-      throw new ConflictError(cid)
-    }
-    const next = new Uint8Array(off + diff.length)
-    next.set(current.subarray(0, off))
-    next.set(diff, off)
-    if (next.length !== record.total_len) {
-      throw new ConflictError(cid)
-    }
-    if (crc32(next) !== record.crc >>> 0) {
-      throw new ConflictError(cid)
-    }
-    current = next
-    ts = record.ts
-  }
 
-  if (current === base) {
-    return false
-  }
-
-  // 校验通过：解密 → 落库 → 更新基线 → 通知 UI
-  const key = await keyFor(cid)
-  const plain = await decryptBytes(key, current)
-  const session = deserializeForSync<Session>(decode(plain))
-  await db.savePulledWithBaseline(session, { id: cid, cipher: current, ts, crc: crc32(current) })
-  return true
-}
-
-class ConflictError extends Error {
-  constructor(readonly cid: string) {
-    super('diff conflict: ' + cid)
-  }
-}
-
-/** 冲突兜底：向服务器要全量密文，重建基线 */
-async function resyncFull(cid: string): Promise<void> {
-  if (!userId) {
-    return
-  }
-  const records = await listConversations(userId, 0)
-  const rec = records.find((item) => item.conversation_id === cid)
-  if (!rec) {
-    return
-  }
-  const key = await keyFor(cid)
-  const cipher = fromBase64(rec.cipher)
-  const plain = await decryptBytes(key, cipher)
-  const session = deserializeForSync<Session>(decode(plain))
-  await db.savePulledWithBaseline(session, {
-    id: cid,
-    cipher,
-    ts: rec.rev,
-    crc: crc32(cipher),
-  })
-}
-
-const activeIds = async (): Promise<Set<string>> =>
-  new Set((await db.loadSessionSummaries()).map((s) => s.id))
-
-/** 处理一批远端记录（可能涉及多个会话） */
-async function applyRecords(records: DiffRecord[]): Promise<void> {
-  const known = await activeIds()
-  let changed = false
-  const byCid = new Map<string, DiffRecord[]>()
-  for (const record of records) {
-    cursor = Math.max(cursor, record.ts)
-    // 本地没有这个会话：别的设备新建的，拉一次全量并在通知后刷新列表
-    if (!known.has(record.cid)) {
-      try {
-        await resyncFull(record.cid)
-        changed = true
-      } catch (error) {
-        // eslint-disable-next-line no-console
-        console.error('[sync] new session resync failed', record.cid, error)
-      }
-      continue
-    }
-    const list = byCid.get(record.cid) ?? []
-    list.push(record)
-    byCid.set(record.cid, list)
-  }
-
-  for (const [cid, list] of byCid) {
-    list.sort((a, b) => a.ts - b.ts)
+    let record: { id: string } | null = null
     try {
-      if (await applyDiffs(cid, list)) {
-        changed = true
+      if (recordId) {
+        await updateConversation(recordId, payload)
+        record = { id: recordId }
+      } else {
+        record = await createConversation(current, payload)
       }
     } catch (error) {
-      // eslint-disable-next-line no-console
-      console.warn('[sync] apply diffs failed', cid, error)
-      if (error instanceof ConflictError) {
-        // eslint-disable-next-line no-console
-        try {
-          await resyncFull(cid)
-          changed = true
-        } catch (resyncError) {
-          // eslint-disable-next-line no-console
-          console.error('[sync] resync failed', cid, resyncError)
-        }
-      } else {
-        // eslint-disable-next-line no-console
-        console.error('[sync] apply failed', cid, error)
+      if (isUnauthorized(error)) {
+        logout()
+        return
       }
+      const status = (error as { status?: number }).status
+      if (status === 409) {
+        // 冲突：以服务端为准
+        await pullOne(cid, true)
+        return
+      }
+      if (status === 400 && !isRetry) {
+        // 400 重试一次（可能是 diff 计算竞态）
+        await pushOne(cid, true)
+        return
+      }
+      throw error
     }
-  }
-  if (changed) {
-    notify()
+
+    await db.saveBase({
+      cid,
+      recordId: record.id,
+      cipher: diff.newCipher,
+      crc: diff.newCrc,
+      updated: Date.now(),
+    })
+    pushFailures.delete(cid)
+  } finally {
+    pushing.delete(cid)
+    setSessionSyncing(cid, false)
   }
 }
 
-/** 兜底轮询：只取增量，Realtime 正常时几乎无变化 */
-async function poll(): Promise<void> {
-  if (!userId || !masterKey || !visible()) {
+// ---------- 拉取 ----------
+
+/**
+ * 拉取一个会话（企划书第六节）。同一 cid 串行化。
+ */
+export function pullOne(cid: string, force = false): Promise<void> {
+  const previous = pullChains.get(cid) ?? Promise.resolve()
+  const next = previous.catch(() => {}).then(() => pullOneNow(cid, force))
+  pullChains.set(cid, next)
+  next.finally(() => {
+    if (pullChains.get(cid) === next) {
+      pullChains.delete(cid)
+    }
+  })
+  return next
+}
+
+async function pullOneNow(cid: string, force = false): Promise<void> {
+  // 本地正在 push 该会话：以本地为准，等 push 落库后再按需拉取，避免 base 被半途覆盖。
+  // 例外：409 冲突时 pushOne 主动调用（force），必须以服务端为准。
+  if (!force && pushing.has(cid)) {
     return
   }
+  setSessionSyncing(cid, true)
   try {
-    const records = await listAllDiffs(userId, cursor)
-    await applyRecords(records)
-    saveCursor(userId, cursor)
+    // meta = 摘要（含 record id / crc / size）
+    const meta = await findConversationByCid(cid)
+    if (!meta) {
+      return
+    }
+    const base = await db.loadBase(cid)
+    if (base && base.crc === meta.crc && base.recordId === meta.id) {
+      return
+    }
+    // 下载密文：base 存在且 base.cipher 比服务端短 → Range 尾部；否则全量
+    const downloaded = await downloadCipher(meta, base?.cipher.length ?? 0)
+    const newCipher =
+      base && base.cipher.length > 0
+        ? concatBytes(base.cipher, downloaded)
+        : downloaded
+
+    let session: Session
+    try {
+      const { plain } = await decryptCipher(cid, newCipher)
+      session = JSON.parse(plain) as Session
+    } catch (error) {
+      // 解密失败通常是因为半途的 Range 拼接（base 与远端 size 不一致）造成，
+      // 属于可恢复：丢弃本次结果，下次 pull 会全量重来。
+      // 真正的密钥错误会在 unlock 探针阶段就被拦下，这里不退出登录。
+      // eslint-disable-next-line no-console
+      console.warn('[sync] decrypt failed, skip this pull', cid, error)
+      return
+    }
+
+    await db.savePulledWithBase(session, {
+      cid,
+      recordId: meta.id,
+      cipher: newCipher,
+      crc: meta.crc,
+      updated: Date.now(),
+    })
+    // 拉取后本地已有明文，若还没激活则补激活，后续编辑才能推送
+    activated.add(cid)
+    notify()
   } catch (error) {
+    if (isUnauthorized(error)) {
+      logout()
+      return
+    }
     // eslint-disable-next-line no-console
-    console.error('[sync] poll failed', error)
+    console.error('[sync] pull failed', cid, error)
+  } finally {
+    setSessionSyncing(cid, false)
   }
+}
+
+function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const out = new Uint8Array(a.length + b.length)
+  out.set(a, 0)
+  out.set(b, a.length)
+  return out
+}
+
+// ---------- 摘要合并 ----------
+
+/** 把远端摘要并入本地：远端有而本地没有的会话写一条摘要占位，标题同步到已有会话 */
+const mergeSummaryIntoLocal = async (remote: ConvSummary[]): Promise<void> => {
+  const localSummaries = await db.loadSessionSummaries()
+  const localById = new Map(localSummaries.map((s) => [s.id, s]))
+  for (const item of remote) {
+    const local = localById.get(item.cid)
+    if (!local) {
+      // 其它设备新建的会话：写摘要占位，明文懒加载（点开时 pullOne）
+      await db.putRemoteSummary({
+        id: item.cid,
+        title: item.title || '',
+        createdAt: Date.parse(item.updated) || Date.now(),
+        updatedAt: Date.parse(item.updated) || Date.now(),
+      })
+      continue
+    }
+    if (item.title && item.title !== local.title) {
+      await db.putRemoteSummary({ ...local, title: item.title })
+    }
+  }
+  notify()
 }
 
 // ---------- Realtime ----------
 
-/** 订阅 diffs 集合：服务端主动推变更，只推元数据（不含正文） */
+/** SSE 订阅 conversations：变更时刷新摘要，当前会话则拉正文 */
 async function subscribeRealtime(): Promise<void> {
   if (!userId) {
     return
   }
   try {
-    const unsubscribe = await pb.collection('diffs').subscribe<DiffRecord>('*', (event) => {
-      const record = event.record as unknown as DiffRecord
-      // eslint-disable-next-line no-console
-      if (!record || record.user !== userId) {
+    const unsubscribe = await pb.collection('conversations').subscribe('*', (event) => {
+      const record = event.record as unknown as ConvSummary & { user?: string }
+      if (!record || !record.cid) {
         return
       }
       if (event.action === 'delete') {
+        maybePull(record.cid)
         return
       }
-      const owner = userId
-      if (!owner) {
-        return
-      }
-      void (async () => {
-        try {
-          await applyRecords([record])
-          saveCursor(owner, cursor)
-          // 无论走 diff 还是全量兜底，都通知 UI 重新读一次
-          notify()
-        } catch (error) {
-          // eslint-disable-next-line no-console
-          console.error('[sync] realtime apply failed', error)
-        }
-      })()
+      maybePull(record.cid, record)
     })
     unsubscribers.push(unsubscribe)
-    // conversations 的全量记录也要订阅：新会话首次上传、以及 diff 缺失时的兜底全靠它
-    const unsubscribeConv = await pb.collection('conversations').subscribe('*', (event) => {
-      const record = event.record as unknown as { conversation_id?: string; user?: string; rev?: number }
-      if (!record || record.user !== userId || !record.conversation_id) {
-        return
-      }
-      const cid = record.conversation_id
-      void (async () => {
-        const local = await db.loadBaseline(cid)
-        // 本地没有基线，或远端版本更新 → 拉全量重建
-        if (!local || local.ts < (record.rev ?? 0)) {
-          await resyncFull(cid)
-          notify()
-        }
-      })().catch((error: unknown) => {
-        // eslint-disable-next-line no-console
-        console.error('[sync] conversation push failed', error)
-      })
-    })
-    unsubscribers.push(unsubscribeConv)
     realtimeConnected = true
+    notifyState()
+    // 连接成功：停掉轮询
+    stopPolling()
   } catch (error) {
     realtimeConnected = false
+    notifyState()
     // eslint-disable-next-line no-console
     console.warn('[sync] realtime unavailable, fallback to polling', error)
+  }
+}
+
+/** 收到远端变更：当前会话且 crc 不同 → pullOne */
+let currentCid: string | null = null
+export function setCurrentCid(cid: string | null): void {
+  currentCid = cid
+}
+
+function maybePull(cid: string, meta?: ConvSummary): void {
+  if (!userId) {
+    return
+  }
+  void (async () => {
+    const base = await db.loadBase(cid)
+    if (meta && base && base.crc === meta.crc) {
+      return
+    }
+    // 只对「当前打开的会话」或「已有基线」的会话主动拉正文；其它等用户打开
+    if (cid === currentCid || base) {
+      await pullOne(cid)
+    } else {
+      notify()
+    }
+  })().catch(() => {})
+}
+
+// ---------- 轮询（仅 SSE 断开时） ----------
+
+function startPolling(): void {
+  if (pollTimer) {
+    return
+  }
+  pollTimer = setInterval(async () => {
+    if (!userId || !unlocked) {
+      return
+    }
+    try {
+      const list = await pb.collection('conversations').getList(1, 50, {
+        fields: 'id,cid,crc',
+        sort: '-updated',
+      })
+      for (const item of list.items as unknown as ConvSummary[]) {
+        const base = await db.loadBase(item.cid)
+        if (!base || base.crc !== item.crc) {
+          // 串行 await，避免并发
+          await pullOne(item.cid)
+        }
+      }
+    } catch (error) {
+      if (isUnauthorized(error)) {
+        logout()
+      }
+    }
+  }, POLL_INTERVAL)
+}
+
+function stopPolling(): void {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
   }
 }
 
 // ---------- 生命周期 ----------
 
 /**
- * 启动同步。用最新一条记录做解密探针校验密码是否正确。
- * 返回失败原因供界面提示。
+ * 启动同步（企划书第八节 init）：
+ *   1. 已解锁才继续
+ *   2. 拉摘要并入本地
+ *   3. 连 SSE；未连上 → 轮询
  */
-/** 粗略校验解密结果是不是会话结构，用于区分「密码正确」与「乱码」 */
-function isSessionShape(value: unknown): value is Session {
-  if (!value || typeof value !== 'object') {
-    return false
-  }
-  const session = value as Partial<Session>
-  return (
-    typeof session.id === 'string' &&
-    Array.isArray(session.messages) &&
-    session.messages.every((m) => m && typeof m === 'object' && typeof m.id === 'string')
-  )
-}
-
-export async function start(
-  uid: string,
-  key: CryptoKey
-): Promise<{ ok: boolean; reason?: 'decrypt' | 'network' }> {
+export async function start(uid: string, key: CryptoKey): Promise<{ ok: boolean; reason?: 'network' }> {
   stop()
   userId = uid
   masterKey = key
-  cursor = loadCursor(uid)
-
   try {
-    const records = await listConversations(uid, 0)
-
-    /*
-     * 密钥校验（必须有）：
-     * 密码错误时解密一定失败（GCM 校验-tag 不匹配）。
-     * 优先用本地基线探针 —— 刷新页面后本地一定有数据，即使服务器被清空也能拒绝错误密码；
-     * 本地为空时再用服务器最新一条记录。
-     * 两边都没有数据（全新账号）无从校验，放行。
-     */
-    let probeCipher: Uint8Array | null = null
-    let probeCid: string | null = null
-    const localSummaries = await db.loadSessionSummaries()
-    for (const summary of localSummaries) {
-      const baseline = await db.loadBaseline(summary.id)
-      if (baseline && baseline.cipher.length > 0) {
-        probeCipher = baseline.cipher
-        probeCid = summary.id
-        break
-      }
-    }
-    if (!probeCipher && records.length > 0) {
-      const newest = [...records].sort((a, b) => b.rev - a.rev)[0]
-      probeCipher = fromBase64(newest.cipher)
-      probeCid = newest.conversation_id
-    }
-    if (probeCipher && probeCid) {
-      /*
-       * 注意：流式加密是 XOR，密码错误时解密不会抛错，只会得到乱码。
-       * 因此必须验证「解密结果是否是合法会话 JSON」——这是本方案唯一的密钥正确性判据。
-       */
-      try {
-        const plain = await decryptBytes(await keyFor(probeCid), probeCipher)
-        const session = deserializeForSync<Session>(decode(plain))
-        if (!isSessionShape(session)) {
-          return { ok: false, reason: 'decrypt' }
-        }
-        // 会话内的时间戳必须落在合理范围，乱码几乎不可能通过
-        if (typeof session.updatedAt !== 'number' || session.updatedAt <= 0) {
-          return { ok: false, reason: 'decrypt' }
-        }
-      } catch {
-        return { ok: false, reason: 'decrypt' }
-      }
-    }
-    // 首屏：把所有增量按会话基线重建一次
-    await applyRecords(await listAllDiffs(uid, 0))
-    saveCursor(uid, cursor)
-    // 本地没有基线的会话（新设备/换设备）从全量密文重建；
-    // 有基线但 rev 更新的，说明错过了增量，也重建一次
-    for (const rec of records) {
-      const local = await db.loadBaseline(rec.conversation_id)
-      if (!local || local.ts < rec.rev) {
-        await resyncFull(rec.conversation_id).catch(() => {})
-      }
-    }
+    await initWorker(key)
+    unlocked = true
   } catch (error) {
     // eslint-disable-next-line no-console
-    console.error('[sync] initial pull failed', error)
+    console.error('[sync] worker init failed', error)
     return { ok: false, reason: 'network' }
   }
 
-  // eslint-disable-next-line no-console
-  await subscribeRealtime()
-  pollTimer = setInterval(() => void poll(), POLL_INTERVAL)
-  visHandler = () => {
-    if (visible()) {
-      void flushOutbox()
-      void poll()
+  try {
+    setSummarySyncing(true)
+    const remote = await listConversationSummaries()
+    await mergeSummaryIntoLocal(remote)
+  } catch (error) {
+    setSummarySyncing(false)
+    if (isUnauthorized(error)) {
+      logout()
     }
+    // eslint-disable-next-line no-console
+    console.error('[sync] initial summary failed', error)
+    return { ok: false, reason: 'network' }
+  } finally {
+    setSummarySyncing(false)
   }
-  document.addEventListener('visibilitychange', visHandler)
+
+  await subscribeRealtime()
+  if (!realtimeConnected) {
+    startPolling()
+  }
 
   setSyncHooks({
-    onSaved: (cid: string) => enqueueSession(cid),
-    onDeleted: (cid: string) => deleteRemoteSession(cid),
-    onPulled: async () => {
-      // 拉取统一走 diff 链路，这里保留给未来扩展
-    },
+    onSaved: (cid) => enqueueSession(cid),
+    onDeleted: (cid) => deleteRemoteSession(cid),
+    onPulled: async () => {},
   })
   return { ok: true }
 }
@@ -593,14 +551,7 @@ export function stop(): void {
     clearTimeout(pushTimer)
     pushTimer = null
   }
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
-  if (visHandler) {
-    document.removeEventListener('visibilitychange', visHandler)
-    visHandler = null
-  }
+  stopPolling()
   for (const unsubscribe of unsubscribers) {
     try {
       unsubscribe()
@@ -610,51 +561,45 @@ export function stop(): void {
   }
   unsubscribers = []
   if (pb.authStore.isValid) {
-    void pb.collection('diffs').unsubscribe('*').catch(() => {})
+    void pb.collection('conversations').unsubscribe('*').catch(() => {})
   }
+  void resetWorker()
   clearSyncHooks()
-  convKeys.clear()
   activated.clear()
   pushFailures.clear()
   outbox = new Map()
+  pullChains.clear()
+  pushing.clear()
+  sessionSyncing.clear()
   userId = null
+  unlocked = false
   masterKey = null
-  cursor = 0
+  currentCid = null
   flushing = false
   realtimeConnected = false
+  setSummarySyncing(false)
+  notifyState()
 }
 
-/** 本地删除会话：清远端全量密文与整条增量链 */
+/** 本地删除会话：删除服务端记录 */
 export function deleteRemoteSession(cid: string): void {
-  if (!userId) {
-    return
-  }
-  outbox.delete(cid)
-  convKeys.delete(cid)
-  const uid = userId
   void (async () => {
-    await deleteDiffsByCid(uid, cid)
-    await deleteConversationByCid(uid, cid)
-  })().catch((error: unknown) => {
-    // eslint-disable-next-line no-console
-    console.error('[sync] delete remote failed', error)
-  })
+    const base = await db.loadBase(cid)
+    if (base?.recordId) {
+      try {
+        await deleteConversation(base.recordId)
+      } catch (error) {
+        // eslint-disable-next-line no-console
+        console.error('[sync] delete remote failed', error)
+      }
+    }
+    outbox.delete(cid)
+  })()
 }
 
-/** 供设置页显示同步状态 */
-export const syncState = {
-  get realtime(): boolean {
-    return realtimeConnected
-  },
-  get pending(): number {
-    return outbox.size
-  },
-}
-
-/** 激活会话：首次发送消息时调用，之后才参与同步 */
 /** 激活会话：用户在其中发过消息后调用，此后参与云端同步 */
 export function activateSession(cid: string): void {
-  if (!userId || !masterKey) {
+  if (!userId || !unlocked) {
     return
   }
   activated.add(cid)
@@ -662,14 +607,8 @@ export function activateSession(cid: string): void {
   flushNow()
 }
 
-/** 兼容旧调用：确保 user 记录存在时可用 */
-export const currentSyncUser = (): string | null => currentUser()?.id ?? null
-
 /**
  * 清空云端聊天数据（保留 API Key），用于导入覆盖、删除全部对话。
- *
- * 本地历史被整体替换后，服务端的 conversations/diffs 必须先清空再重建，
- * 否则旧数据会成为「远端更新」被拉回，导致本地与云端完全对不上。
  * 本地基线一并清掉，下次推送会重新上传全量。
  */
 export async function wipeRemoteData(): Promise<void> {
@@ -677,23 +616,51 @@ export async function wipeRemoteData(): Promise<void> {
   if (!current) {
     return
   }
-  // 暂停推送，避免清理过程中还有写队列在跑
   const pending = outbox
   outbox = new Map()
   try {
     await wipeServerData(current, { keepSecret: true })
-    await db.clearAllBaselines()
+    await db.clearAllBases()
     activated.clear()
     pushFailures.clear()
-    cursor = 0
-    saveCursor(current, 0)
   } catch (error) {
     // eslint-disable-next-line no-console
     console.error('[sync] wipe remote failed', error)
   } finally {
-    // 清理期间进入队列的会话重新入队
     for (const cid of pending.keys()) {
       outbox.set(cid, Date.now())
     }
   }
+}
+
+/**
+ * 改密（企划书第九节 A 端）：
+ *   服务端 tokenKey 轮换 → users hook 清空该用户 conversations；
+ *   客户端清 base，sessions 明文保留；UI 重新登录拿新 token 后跑 init。
+ * 这里只负责客户端侧的清理。
+ */
+export async function afterPasswordChange(): Promise<void> {
+  await db.clearAllBases()
+  activated.clear()
+  outbox = new Map()
+  pushFailures.clear()
+  notify()
+}
+
+// 默认导出 logout 占位，由 authStore 注入具体实现（避免循环依赖）
+type LogoutFn = () => void
+let logoutImpl: LogoutFn = () => {}
+export function setLogoutHandler(fn: LogoutFn): void {
+  logoutImpl = fn
+}
+function logout(): void {
+  logoutImpl()
+}
+
+/** 供设置页/诊断读取 */
+export const currentSyncUser = (): string | null => userId
+
+/** 当前主密钥（secretSync 用同一把做 AES-GCM）；未解锁返回 null */
+export function getMasterKey(): CryptoKey | null {
+  return masterKey
 }

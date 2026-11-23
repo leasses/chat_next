@@ -25,7 +25,7 @@ import { CollapsedSider } from '../components/sider/CollapsedSider.js'
 import { closeMobileSider } from '../components/sider/mobileSiderState.js'
 import { MobileSider, Sider } from '../components/sider/Sider.js'
 import { AuthScreen } from '../components/auth/AuthScreen.js'
-import { useAuthStore } from '../lib/authStore.js'
+import { actions, useAuthStore } from '../lib/authStore.js'
 import styles from './App.module.css'
 
 export const App = () => {
@@ -54,6 +54,13 @@ export const App = () => {
   const authPhase = useAuthStore((state) => state.phase)
 
   usePreventPageScroll(isMobile)
+
+  // 刷新后若 sessionStorage 仍持有主密钥，静默恢复同步（免重新解锁）
+  useEffect(() => {
+    if (useAuthStore.getState().phase === 'unlock') {
+      void actions.restore()
+    }
+  }, [])
 
   useEffect(() => {
     document.documentElement.lang = locale

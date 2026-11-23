@@ -2,6 +2,7 @@ import clsx from 'clsx'
 import { useIsMobile } from '../../app/viewport.js'
 import { useTranslate } from '../../i18n/index.js'
 import type { Session } from '../../services/chat/types.js'
+import { useSessionSyncing } from '../../lib/useSyncState.js'
 import { ChatInput } from '../chatInput/ChatInput.js'
 import { MessageList } from '../messages/MessageList.js'
 import { MobileHeader } from './MobileHeader.js'
@@ -19,6 +20,7 @@ export const SessionView = ({
 }) => {
   const t = useTranslate()
   const isMobile = useIsMobile()
+  const syncing = useSessionSyncing(session.id)
   const title = session.title || t('untitledChat')
   return (
     <div className={styles.view}>
@@ -36,6 +38,11 @@ export const SessionView = ({
         streaming={streaming}
         footer={
           <div className={styles.inputContainer}>
+            {syncing ? (
+              <div className={styles.syncingHint} role="status" aria-live="polite">
+                {t('syncSessionSyncing')}
+              </div>
+            ) : null}
             <ChatInput sessionId={session.id} />
             <div className={styles.caveat}>{t('contentCaveat')}</div>
           </div>

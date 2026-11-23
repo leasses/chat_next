@@ -6,10 +6,10 @@
 
 ## 特性
 
-- **客户端加密**：PBKDF2-SHA256（10 万次迭代，每用户独立 salt）派生密钥，AES-256-GCM 加密
-- **流式增量同步**：只上传变化的字节，追加一轮对话约 **2%** 的全量大小
-- **实时多端**：PocketBase Realtime 推送，实测跨设备 **150ms** 到达
-- **只同步激活会话**：导入的历史包永久留在本地，只有聊过的会话才上云
+- **客户端加密**：PBKDF2-SHA256（10 万次迭代，每用户独立 salt）派生密钥，AES-256-GCM 加密；加解密与 diff 全部在 Web Worker 内完成
+- **流式增量同步**：确定性流式密文，只上传变化的字节；服务端按 offset 拼接并做 CRC 校验，追加一轮对话约 **2%** 的全量大小
+- **实时多端**：PocketBase Realtime 推送，断线自动降级为 5s 轮询
+- **只同步激活会话**：导入的历史包永久留在本地，只有聊过的会话才上云；启动只拉摘要，正文懒加载
 - **邮箱验证码注册**：一次性码 + 多维度限流，防批量注册
 - **模型通道**：DeepSeek 官方（浏览器直连）/ 第三方网关（支持 Anthropic 与 OpenAI 两种协议）
 - **服务端一致性**：导入覆盖、删除全部、重置后自动清空云端，避免拉回已删除数据
@@ -17,17 +17,18 @@
 ## 架构
 
 ```
-浏览器                          服务器
-┌──────────────────┐           ┌──────────────────┐
-│ IndexedDB 明文    │           │ PocketBase       │
-│   ↓ 加密          │  同步     │  conversations   │
-│ 流式增量密文      │ ────────► │  diffs   （增量） │
-│   ↑ 实时推送      │ ◄──────── │  secrets （配置） │
-└──────────────────┘           │  users           │
-                               └──────────────────┘
+浏览器                              服务器
+┌────────────────────┐             ┌────────────────────────────┐
+│ IndexedDB 明文      │             │ PocketBase (单二进制)       │
+│ base: 密文基线      │  diff 上行   │  conversations（file 密文） │
+│   ↓ Worker 加密     │ ──────────► │   hook: CRC 校验 + 拼接     │
+│   ↑ Range 拉取      │ ◄────────── │  secrets （配置）           │
+│ sessionStorage: 密钥│  实时推送    │  users（tokenKey 轮换）     │
+└────────────────────┘             └────────────────────────────┘
 ```
 
-服务器数据：`user` 关系、会话 UUID、时间戳、`cipher` 密文。**无正文、无 Key、无明文**。
+服务器数据：`user` 关系、业务 `cid`、`cipher` 密文**文件**、`crc`/`size`/`title`。**无正文、无 Key、无明文**。
+record 标识一律用 PocketBase 内置 id；`cid` 只做 filter，不建唯一索引。
 
 ## 快速开始
 
@@ -56,8 +57,9 @@ chmod +x init.sh
 ./init.sh http://127.0.0.1:8090 admin@example.com '你的强密码'
 ```
 
-创建超管、集合（`conversations` / `diffs` / `secrets` / `verifications`）、
-给 `users` 加 `crypto_salt` 并设为仅邮箱登录。幂等，可重复执行。
+创建超管账号。集合与 schema 由 `pb_migrations/` 在 `serve` 时自动应用
+（`conversations` / `secrets` / `verifications`、`users.crypto_salt`、API 规则与 hook 所需的一切），
+幂等，可重复执行。
 
 ### 3. 前端
 
@@ -81,12 +83,13 @@ AES-256 密钥 = PBKDF2-SHA256(密码, per-user salt, 100000 次)
 ```
 
 同一会话、同一 offset 的密文恒等，因此**尾部追加不改变前缀**，可以只传增量。
-密钥为 `extractable: false`，锁定/退出即丢弃引用。
+密钥原始字节暂存 sessionStorage（仅当前标签页，刷新免重新解锁，关标签页即清），
+锁定/退出即从内存与 sessionStorage 一并丢弃。
 
 > 没有用 `key[i % len]` 的循环 XOR：等长循环密钥对已知明文攻击零防护，
 > 而对话 JSON 结构完全可预测，攻击者拿到任意明文片段即可还原密钥流。
 
-### 增量上传
+### 增量上传（pushOne）
 
 字段顺序决定 diff 大小，序列化时按「稳定 → 易变」排列：
 
@@ -94,18 +97,27 @@ AES-256 密钥 = PBKDF2-SHA256(密码, per-user salt, 100000 次)
 id / createdAt / rootMessageId  →  messages  →  title / updatedAt
 ```
 
-实测（100 条消息 / 46.3KB）：
+- 首次上传：`POST`，`off=0`，diff 即整段密文
+- 后续更新：`PATCH`，携带 `base_crc` + `off` + diff；服务端校验 `base_crc` 对齐基线、
+  读取旧密文文件、`concat(prefix, diff)` 后核对 `new_crc` 才落库
+- `200` 更新本地基线；`409` 以服务端为准（pullOne）；`400` 重试一次；`401` 登出
 
-| 操作 | 上传量 | 占全量 |
-|---|---|---|
-| 追加一轮对话 | 0.97 KB | **2.1%** |
-| 改标题 | 46 字节 | 0.1% |
-| 只更新时间戳 | 6 字节 | 0.01% |
+### 拉取（pullOne）
+
+启动只拉摘要（`fields=id,cid,title,updated,crc,size`）。打开会话时才拉正文：
+本地基线落后于服务端 `size` 时用 `Range: bytes={baseLen}-` 只取尾部，拼接前缀后整段解密；
+解密失败按可恢复处理，下次全量重来。
+
+### 认证与改密
+
+认证完全使用 PocketBase 内置 token（签名密钥 = 集合 secret + 记录级 tokenKey）。
+**改密码时 tokenKey 自动轮换，所有旧 token 全链路立即失效**；服务端 users update hook
+检测到轮换即删除该用户全部 conversations（含密文文件），客户端清空 base、sessions 明文保留，
+首次编辑时重新上传。
 
 ### 冲突处理
 
-本地密文 = `baseline[0, off) + diff`，之后校验总长度与 CRC32。
-任一不符即丢弃该 diff，向服务器请求全量重建基线。
+服务器权威，冲突不合并：`409` 后直接 pullOne 以服务端为准，本地未推送的修改被覆盖。
 
 ## 模型通道
 
@@ -124,14 +136,16 @@ id / createdAt / rootMessageId  →  messages  →  title / updatedAt
 
 | 位置 | 内容 |
 | --- | --- |
-| 浏览器内存 | 密钥、聊天明文、API Key |
-| localStorage | 鉴权 token、主题偏好、同步游标（**无**密码、密钥、Key） |
-| IndexedDB | 聊天明文（本地优先） |
-| 服务器 | 仅密文 + 索引字段 |
+| 浏览器内存 | 聊天明文、API Key |
+| Web Worker | 密钥、加解密、diff 计算（主线程不碰密钥流） |
+| sessionStorage | 主密钥原始字节（仅当前标签页，关闭即清，**无**密码） |
+| localStorage | 鉴权 token、主题偏好（**无**密码、密钥、Key） |
+| IndexedDB | 聊天明文 + 密文基线（本地优先） |
+| 服务器 | 仅密文文件 + 索引字段 |
 
 - 全站 HTTPS（`crypto.subtle` 要求安全上下文）
 - 日志写入前统一脱敏：Bearer token、`sk-`、长十六进制串都会替换为 `[redacted]`
-- 锁定/退出清空内存中的密钥与 Key
+- 锁定/退出清空内存与 sessionStorage 中的密钥与 Key
 - **忘记密码无法恢复**：服务器无法解密，只能在登录页「清空加密数据并重建」
 
 ## 项目结构
@@ -139,22 +153,25 @@ id / createdAt / rootMessageId  →  messages  →  title / updatedAt
 ```
 src/
 ├── lib/
-│   ├── crypto.ts        PBKDF2 + AES-GCM
-│   ├── streamcipher.ts  流式密钥流、CRC32、增量友好序列化
-│   ├── syncEngine.ts    推送/拉取/实时订阅/冲突处理
+│   ├── crypto.ts        PBKDF2 + AES-GCM 主密钥
+│   ├── streamcipher.ts  确定性流式密钥流、CRC32、增量友好序列化
+│   ├── sync.worker.ts   Worker：加解密 + diff（不阻塞主线程）
+│   ├── syncWorker.ts    Worker 的主线程 RPC 封装
+│   ├── syncEngine.ts    pushOne/pullOne/init/realtime+轮询/冲突处理
 │   ├── secretSync.ts    Key 与通道配置的密文同步
 │   ├── logger.ts        环形日志缓冲（带脱敏）
 │   ├── gateway.ts       第三方网关转发客户端
-│   └── pb.ts            PocketBase 客户端
+│   └── pb.ts            PocketBase 客户端（摘要/Range 下载/推送）
 ├── services/
-│   ├── chat/            会话状态、IndexedDB、导入导出
+│   ├── chat/            会话状态、IndexedDB（sessions + base）、导入导出
 │   ├── api/             DeepSeek Anthropic 兼容接口
 │   └── provider.ts      通道配置
 ├── components/          UI（沿用原版结构）
 └── i18n/                中英文
 pocketbase/
-├── pb_hooks/main.pb.js  邮箱验证码 + 网关转发
-├── init.sh              集合初始化
+├── pb_hooks/main.pb.js  邮箱验证码 + 网关转发 + 同步引擎 hook（CRC 校验/拼接/改密清空）
+├── pb_migrations/       schema 演进（serve 时自动应用）
+├── init.sh              超管初始化
 ├── DEPLOY.md            Ubuntu + Nginx 部署
 └── README.md            后端说明
 ```
@@ -166,16 +183,21 @@ pocketbase/
 ## 测试
 
 ```bash
-export PB_ADMIN_PASSWORD='你的超管密码'
-npm run test:e2e     # 双端实时同步
-npm run test:wipe    # 清空重建
-npm run test:unlock  # 错误密码必须被拒绝
+npm run test:smoke   # 首发 POST 全量 + 第二条消息 PATCH 增量拼接 + 服务端无明文
+npm run test:multi   # 双端：B 拉摘要、打开会话看到 A 的消息
+npm run test:pwd     # 改密：服务端清空、旧 token 失效、本机明文保留
 ```
 
-需要本地 PocketBase 与前端已启动。
+需要本地 PocketBase（8090）与已构建的前端（`npm run build && npm run deploy:copy`）。
+超管密码默认 `admin123456`（可用 `PB_ADMIN_PASSWORD` 覆盖），仅限本地开发。
 
 ## 版本
 
+- **v5.0.0** — 同步引擎完全重构：密文改为服务端 file 字段，服务端 hook 按 offset
+  拼接增量并做 CRC 校验（409 以服务端为准）；删除独立 diffs 集合；
+  加解密与 diff 移入 Web Worker；密钥暂存 sessionStorage（刷新免解锁）；
+  认证改用 PB 内置 token，改密即 tokenKey 轮换 + 服务端清空该用户会话；
+  启动只拉摘要、正文懒加载；Range 增量拉取
 - **v4.0.0** — 输入框支持换行（Ctrl/Cmd+Enter 发送）、侧栏与弹层动画、
   移动端图标与键盘遮挡优化；移除链接导入（导出包的 OBS 下载不返回 CORS 头，
   浏览器无法直接拉取，服务端转发同样被签名校验拒绝）

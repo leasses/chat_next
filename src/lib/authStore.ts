@@ -1,11 +1,11 @@
 /**
  * 认证状态机：boot → login/unlock → ready。
- * - 密码仅用于：PocketBase 鉴权 + 本地 PBKDF2 派生 AES-256-GCM 密钥；
- * - 密钥与明文密码不落 localStorage，锁定/退出即清内存；
+ * - 密码仅用于：PocketBase 鉴权 + 本地 PBKDF2 派生 AES-256 主密钥；
+ * - 主密钥原始字节存 sessionStorage（同标签页刷新免重新解锁），关标签页即清；
  * - 忘记密码无法恢复数据，仅支持「清空加密数据并重建」（产品明示）。
  */
 import { create } from 'zustand'
-import { deriveKey, generateSalt } from './crypto.js'
+import { deriveKey, exportMasterKey, generateSalt, importMasterKey } from './crypto.js'
 import {
   pb,
   signIn,
@@ -14,6 +14,7 @@ import {
   ensureSalt,
   overwriteSalt,
   wipeServerData,
+  changePassword as pbChangePassword,
   currentUser,
   getPbUrl,
   setPbUrl,
@@ -48,6 +49,28 @@ export const useAuthStore = create<AuthState>(() => ({
 
 const setState = useAuthStore.setState
 
+/** sessionStorage 里的主密钥槽位（仅当前标签页） */
+const KEY_SLOT = 'chat-demo:master-key'
+
+const readStoredKey = (): string | null => {
+  try {
+    return sessionStorage.getItem(KEY_SLOT)
+  } catch {
+    return null
+  }
+}
+const writeStoredKey = (value: string | null): void => {
+  try {
+    if (value === null) {
+      sessionStorage.removeItem(KEY_SLOT)
+    } else {
+      sessionStorage.setItem(KEY_SLOT, value)
+    }
+  } catch {
+    // 存储不可用时仅本次内存有效
+  }
+}
+
 /** PocketBase 报错转界面文案；不回显服务端原始堆栈 */
 const friendlyError = (error: unknown): string => {
   if (error instanceof TypeError) {
@@ -57,7 +80,6 @@ const friendlyError = (error: unknown): string => {
   const data = (error as { response?: { data?: Record<string, { message?: string; code?: string }> } })
     ?.response?.data
   const code = data ? Object.values(data)[0]?.code : undefined
-  // 注册时的字段校验（邮箱格式、密码太短、邮箱已被占用）与登录失败是不同的 400，不能混为一谈
   if (code?.startsWith('validation_')) {
     const field = Object.keys(data ?? {})[0] ?? ''
     if (code === 'validation_not_unique') {
@@ -71,7 +93,6 @@ const friendlyError = (error: unknown): string => {
     }
     return translate('errInvalidField', { field })
   }
-  // 验证码 / 限流等业务错误由服务端 hook 返回中文 message，原样透出
   const serverMessage = (error as { response?: { message?: string } } | null)?.response?.message
   if (status === 400 && serverMessage && /验证码|频繁|上限|邮箱/.test(serverMessage)) {
     return serverMessage
@@ -95,6 +116,22 @@ setState({
   email: user?.email ?? '',
 })
 
+/** 用已解锁的主密钥启动同步并进入主界面 */
+const enterReady = async (uid: string, key: CryptoKey): Promise<void> => {
+  const result = await sync.start(uid, key)
+  if (!result.ok) {
+    sync.stop()
+    throw new Error('sync start failed')
+  }
+  await loadSecretIntoMemory()
+  const legacy = useLegacyApiKey()
+  if (legacy && !useSettings.getState().apiKey) {
+    setApiKeyMemory(legacy)
+    void pushSecret(legacy)
+  }
+  setState({ phase: 'ready', busy: false, error: null })
+}
+
 export const actions = {
   setPbUrl(url: string): void {
     if (url && url !== getPbUrl()) {
@@ -106,10 +143,14 @@ export const actions = {
     setState({ busy: true, error: null })
     try {
       const authUser = await signIn(email.trim(), password)
-      await ensureSalt(authUser)
+      const salt = await ensureSalt(authUser)
+      // 登录即派生并暂存主密钥，随后尝试自动解锁（免二次输入）
+      const key = await deriveKey(password, salt)
+      writeStoredKey(await exportMasterKey(key))
       setState({ email: authUser.email, phase: 'unlock', busy: false, needsWipe: false })
+      await enterReady(authUser.id, key)
     } catch (error) {
-      setState({ busy: false, error: friendlyError(error) })
+      setState({ busy: false, error: friendlyError(error), phase: 'unlock' })
     }
   },
 
@@ -129,14 +170,17 @@ export const actions = {
     setState({ busy: true, error: null })
     try {
       const authUser = await signUp(email.trim(), password, code.trim())
-      await ensureSalt(authUser)
-      setState({ email: authUser.email, phase: 'unlock', busy: false, needsWipe: false })
+      const salt = await ensureSalt(authUser)
+      const key = await deriveKey(password, salt)
+      writeStoredKey(await exportMasterKey(key))
+      setState({ email: authUser.email, busy: false, needsWipe: false })
+      await enterReady(authUser.id, key)
     } catch (error) {
       setState({ busy: false, error: friendlyError(error) })
     }
   },
 
-  /** 解锁：派生密钥 → 全量拉取 + 解密探针 → 启动同步 → 进主界面 */
+  /** 解锁：派生密钥 → 暂存 → 启动同步 → 进主界面 */
   async unlock(password: string): Promise<void> {
     const user = currentUser()
     if (!user?.crypto_salt) {
@@ -146,32 +190,62 @@ export const actions = {
     setState({ busy: true, error: null, needsWipe: false })
     try {
       const key = await deriveKey(password, user.crypto_salt)
-      const result = await sync.start(user.id, key)
-      // eslint-disable-next-line no-console
-      if (!result.ok) {
-        sync.stop()
-        setState({
-          busy: false,
-          needsWipe: result.reason === 'decrypt',
-          error:
-            result.reason === 'decrypt'
-              ? translate('errKeyMismatch')
-              : translate('errNetwork'),
-        })
-        return
-      }
-      // 先恢复云端配置（通道模式、Base URL、模型名、Key），保证换设备登录即可用；
-      // 老版本遗留在 localStorage 的 key 仅在云端没有记录时补推。
-      await loadSecretIntoMemory()
-      const legacy = useLegacyApiKey()
-      if (legacy && !useSettings.getState().apiKey) {
-        setApiKeyMemory(legacy)
-        void pushSecret(legacy)
-      }
-      setState({ phase: 'ready', busy: false, error: null })
+      writeStoredKey(await exportMasterKey(key))
+      await enterReady(user.id, key)
     } catch (error) {
       sync.stop()
       setState({ busy: false, error: friendlyError(error) })
+    }
+  },
+
+  /** 刷新后静默恢复：sessionStorage 有主密钥则直接启动同步 */
+  async restore(): Promise<boolean> {
+    const user = currentUser()
+    const raw = readStoredKey()
+    if (!user || !raw) {
+      return false
+    }
+    try {
+      const key = await importMasterKey(raw)
+      setState({ busy: true, error: null })
+      await enterReady(user.id, key)
+      return true
+    } catch (error) {
+      sync.stop()
+      setState({ busy: false, error: friendlyError(error) })
+      return false
+    }
+  },
+
+  /**
+   * 修改密码（企划书第九节）：
+   *   1. PocketBase 改密 → tokenKey 轮换 → 旧 token 全链路失效
+   *   2. 服务端 users hook 删除该用户全部 conversations
+   *   3. 客户端用新密码派生新 key，写 sessionStorage
+   *   4. 清空 db.base；sessions 明文保留
+   *   5. 跑 init（服务端已空，摘要为空）
+   */
+  async changePassword(oldPassword: string, newPassword: string): Promise<void> {
+    const user = currentUser()
+    if (!user?.crypto_salt) {
+      setState({ error: translate('errNoSalt') })
+      return
+    }
+    setState({ busy: true, error: null })
+    try {
+      await pbChangePassword(oldPassword, newPassword)
+      // tokenKey 已轮换：当前 token 立即失效，重新登录拿新 token
+      const authUser = await signIn(user.email, newPassword)
+      const key = await deriveKey(newPassword, authUser.crypto_salt ?? user.crypto_salt)
+      writeStoredKey(await exportMasterKey(key))
+      await sync.afterPasswordChange()
+      // 重跑 init（清掉旧同步状态后重启）
+      sync.stop()
+      await enterReady(authUser.id, key)
+      setState({ busy: false })
+    } catch (error) {
+      setState({ busy: false, error: friendlyError(error) })
+      throw error
     }
   },
 
@@ -187,25 +261,28 @@ export const actions = {
       await wipeServerData(user.id)
       await overwriteSalt(user.id, generateSalt())
       await db.wipeLocal()
+      writeStoredKey(null)
       setState({ busy: false, needsWipe: false, error: null })
     } catch (error) {
       setState({ busy: false, error: friendlyError(error) })
     }
   },
 
-  /** 锁定：停同步、清内存密钥与会话明文，回到解锁页 */
+  /** 锁定：停同步、清内存密钥与 sessionStorage，回到解锁页 */
   lock(): void {
     sync.stop()
     resetForLock()
     setApiKeyMemory(null)
+    writeStoredKey(null)
     setState({ phase: 'unlock', error: null, needsWipe: false })
   },
 
-  /** 退出登录：锁定 + 清服务端会话凭据 + 清本地明文 */
+  /** 退出登录：锁定 + 清服务端凭据 + 清本地明文 */
   async logout(): Promise<void> {
     sync.stop()
     resetForLock()
     setApiKeyMemory(null)
+    writeStoredKey(null)
     try {
       await db.wipeLocal()
     } catch (error) {
@@ -216,6 +293,11 @@ export const actions = {
     setState({ phase: 'login', email: '', error: null, needsWipe: false })
   },
 }
+
+/** syncEngine 的 401 处理：调用 logout */
+sync.setLogoutHandler(() => {
+  void actions.logout()
+})
 
 /** 读取并移除老版本遗留在 localStorage 的 API Key（只进内存，不再落盘） */
 function useLegacyApiKey(): string | null {

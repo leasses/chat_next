@@ -1,33 +1,32 @@
 /**
  * 流式加密内核：密文可按 byte offset 增量传输。
  *
- * 性质（与企划书一致）：
+ * 性质：
  *   同一对话、同一 offset 的明文字节，加密后密文恒等；
- *   尾部追加消息时前面密文不变，因此可以只上传 offset 之后的增量。
+ *   尾部追加消息时前面密文不变，因此服务端只需 concat(prefix, diff) 就能重建完整密文。
  *
- * 与企划书的差异（重要）：
- *   企划书写的是 ciphertext[i] = plaintext[i] ^ key[i % key.length]（等长循环密钥的 XOR）。
- *   那等价于古典一次性密码本，对已知明文攻击是零防护：DeepSeek 导出包的 JSON 结构完全可预测，
- *   攻击者只要知道任意一段明文，就能还原出对应位置的密钥流，进而解密整段对话。
- *   这里改成 PRF 展开的密钥流：keystream = HMAC-SHA256(K, blockIndex)，K 为本对话派生密钥。
- *   - 仍然是纯函数：字节 i 的密钥流只由 (K, i / 32) 决定，与明文体无关 → 同 offset 同密文性质保留；
- *   - 已知明文只能泄露“那一段位置”的密钥流，推不出 K，也影响不到别的对话；
- *   - 每字节多一次 HMAC 块计算（约 200ns），28MB 明文约多 6ms，可忽略。
+ * 实现：keystream = HMAC-SHA256(K, blockIndex)，K 为本对话派生密钥。
+ *   - 纯函数：字节 i 的密钥流只由 (K, i / 32) 决定 → 同 offset 同密文性质成立；
+ *   - 已知明文只能泄露「那一段位置」的密钥流，推不出 K；
+ *   - 确定性流式（等价于固定 nonce 的 ChaCha20 / AES-CTR），满足服务端拼接前提。
  */
 
 const BLOCK = 32
 /** 一个 HMAC 块展开 32 字节；批处理一次算 64 块（2KB），减少 await 次数 */
 const BATCH = 64
 
-/** 每个对话的派生密钥：HMAC-SHA256(masterKey_bytes, "chat-demo-stream-v1:" + cid) */
+/** 每个对话的派生密钥：从主密钥材料 HMAC 派生，做到对话间域分离 */
 export async function deriveConversationKey(
   master: CryptoKey,
   cid: string
 ): Promise<CryptoKey> {
-  // master 不可导出，用 encrypt 做一次域分离，得到每个对话独立的 32 字节材料
   const nonce = new Uint8Array(12)
   new TextEncoder().encodeInto('chat-demo-key-v1:' + cid.slice(0, 8), nonce)
-  const material = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, master, new TextEncoder().encode(cid))
+  const material = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: nonce },
+    master,
+    new TextEncoder().encode(cid)
+  )
   return crypto.subtle.importKey('raw', material, { name: 'HMAC', hash: 'SHA-256' }, false, [
     'sign',
   ])
@@ -55,7 +54,6 @@ async function keystream(key: CryptoKey, offset: number, length: number): Promis
       out.set(new Uint8Array(results[i]), (base + i) * BLOCK)
     }
   }
-  // 对齐到 offset
   const shift = offset - startBlock * BLOCK
   return out.slice(shift, shift + length)
 }
@@ -66,21 +64,6 @@ export async function encryptBytes(key: CryptoKey, plain: Uint8Array): Promise<U
   const out = new Uint8Array(plain.length)
   for (let i = 0; i < plain.length; i++) {
     out[i] = plain[i] ^ ks[i]
-  }
-  return out
-}
-
-/** 只加密 [offset, end) 区间，用于生成 diff 或做增量校验 */
-export async function encryptRange(
-  key: CryptoKey,
-  plain: Uint8Array,
-  offset: number,
-  end: number
-): Promise<Uint8Array> {
-  const ks = await keystream(key, offset, end - offset)
-  const out = new Uint8Array(end - offset)
-  for (let i = 0; i < out.length; i++) {
-    out[i] = plain[offset + i] ^ ks[i]
   }
   return out
 }
@@ -140,28 +123,12 @@ export function crc32(bytes: Uint8Array): number {
 }
 
 /**
- * 计算「把 diff 应用到 base 上之后」整段密文的 CRC32。
- * base 是 [0, off) 的旧密文，tail 是 [off, ...) 的新数据。
- */
-export function crc32Merged(base: Uint8Array, off: number, tail: Uint8Array): number {
-  let c = 0xffffffff
-  for (let i = 0; i < off; i++) {
-    c = CRC_TABLE[(c ^ base[i]) & 0xff] ^ (c >>> 8)
-  }
-  for (let i = 0; i < tail.length; i++) {
-    c = CRC_TABLE[(c ^ tail[i]) & 0xff] ^ (c >>> 8)
-  }
-  return (c ^ 0xffffffff) >>> 0
-}
-
-/**
  * 比较新旧密文，返回第一处差异的 offset。
  * 完全相同时返回 -1。
  */
 export function diffOffset(previous: Uint8Array, next: Uint8Array): number {
   const limit = Math.min(previous.length, next.length)
   let i = 0
-  // 8 字节一组快速跳过相同的头部
   while (i + 8 <= limit) {
     if (
       previous[i] !== next[i] ||
@@ -180,19 +147,15 @@ export function diffOffset(previous: Uint8Array, next: Uint8Array): number {
   while (i < limit && previous[i] === next[i]) {
     i += 1
   }
-  // 前缀完全相同时，较长的那个从 length 开始就是新增内容
   return i === previous.length && previous.length === next.length ? -1 : i
 }
+
 // ---------- 增量友好的序列化 ----------
 
 /**
- * JSON.stringify 按对象插入顺序输出。会话对象里 messages 通常在中间，
- * 追加一条消息会让它后面的字段（rootMessageId 等）整体位移，diff 从中间开始，
- * 20MB 的会话就要重传一半。
- *
- * 这里把 messages 挪到序列化结果的最末尾：前面是 id/title/createdAt/updatedAt，
- * 于是「尾部追加消息」= 前缀完全不变 + 末尾从 ]} 变成 ,...]}，
- * diff 只剩最后几十字节，配合流式加密即可真正增量上传。
+ * 会话对象里 messages 通常在中段，追加一条消息会让其后字段整体位移，diff 从中间开始。
+ * 这里把 messages 挪到序列化结果的最末尾，使「尾部追加消息」= 前缀完全不变。
+ * 字段按「稳定 → 易变」排：rest（id/createdAt…）、messages、title+updatedAt。
  */
 export function serializeForSync(value: Record<string, unknown>): string {
   const { messages, updatedAt, title, ...rest } = value as {
@@ -203,13 +166,6 @@ export function serializeForSync(value: Record<string, unknown>): string {
   if (!Array.isArray(messages)) {
     return JSON.stringify(value)
   }
-  /*
-   * 字段顺序直接决定 diff 的大小，这里按「稳定 → 易变」排：
-   *   1. rest：id / createdAt / rootMessageId 等创建后不再变化的字段
-   *   2. messages：只在末尾追加（编辑中间某条时会从该条开始 diff，属预期）
-   *   3. title + updatedAt：每次保存都会变，放最后，改标题也只影响尾部几十字节
-   * 时间戳是数字，位数变化会让其后的字节全部位移，所以不能放在中间。
-   */
   const head = JSON.stringify(rest)
   const body = head.slice(0, -1)
   const separator = body.length > 1 ? ',' : ''

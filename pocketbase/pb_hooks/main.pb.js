@@ -1,12 +1,29 @@
-// PocketBase JS hook：注册前校验邮箱验证码。
+// PocketBase JS hook：注册前校验邮箱验证码 + 同步引擎业务 hook。
 //
 // 注意：PB 的 goja 每个回调独立编译，文件顶层的函数/常量在 handler 内不可见，
 // 因此所有逻辑都写在对应回调内部，跨回调只通过数据库传递状态。
 //
 //   POST /api/verify/request  { email } -> 生成 6 位码，写 verifications，发信
 //   POST /api/collections/users/records { email, password, passwordConfirm, code } -> 校验后建号
+//
+// 同步引擎（conversations 按 diff 增量拼接）：
+//   - users update：tokenKey 轮换（改密）时删除该用户全部 conversations（含密文文件）
+//   - conversations create：off 必为 0，diff=整段密文，校验后落 cipher 文件
+//   - conversations update：base_crc 对齐基线 → 读旧密文 → concat(prefix, diff) → 校验 new_crc → 落新文件
+//
+// 这些自定义字段（diff_cipher、base_crc、off、diff_crc、new_crc、title）不在 schema 里，
+// 通过 $apis.requestInfo(e.httpContext).data 读取原始请求体。
 
 /// <reference path="../pb_data/types.d.ts" />
+
+// ---------------------------------------------------------------------------
+// 同步引擎用到的 CRC32 与 base64 解码：goja 每个回调独立编译，顶层函数在
+// handler 内不可见（ReferenceError），因此下面两个 conversations hook 各自内联。
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// 注册：邮箱验证码
+// ---------------------------------------------------------------------------
 
 routerAdd('POST', '/api/verify/request', (c) => {
   const CODE_TTL = 10 * 60 * 1000
@@ -154,6 +171,290 @@ cronAdd('cleanup-verifications', '0 * * * *', () => {
 })
 
 // ---------------------------------------------------------------------------
+// 同步引擎：改密即清空该用户全部 conversations（含密文文件）。
+//
+// PocketBase 的 auth token 签名密钥 = 集合级 secret + 记录级 tokenKey 拼接。
+// 改密码时 tokenKey 自动轮换，所有旧 token 验签失败 —— B 端任何 push 直接 401，
+// 到不了 hook。此 hook 只负责把 A 端改密后服务端的旧密文清掉。
+//
+// 不用 $app.truncateCollection（那是全集合截断，不区分 user）。
+// ---------------------------------------------------------------------------
+
+onRecordAfterUpdateRequest((e) => {
+  if (e.collection.name !== 'users') return
+  const oldTk = e.record.originalCopy().getString('tokenKey')
+  const newTk = e.record.getString('tokenKey')
+  if (oldTk === newTk) return
+
+  const records = $app.dao().findRecordsByFilter(
+    'conversations',
+    'user = {:uid}',
+    '',
+    0,
+    0,
+    { uid: e.record.id }
+  )
+  for (let i = 0; i < records.length; i++) {
+    $app.dao().deleteRecord(records[i])
+  }
+}, 'users')
+
+// ---------------------------------------------------------------------------
+// 同步引擎：conversations create —— 首次上传，off 必为 0，diff=整段密文。
+//
+// 自定义字段（不在 schema）：diff_cipher(base64)、diff_crc、new_crc、title。
+// v0.22.10 关键约束：
+//   1. *Request 事件没有 e.json()/e.next()：拒绝用 throw，放行直接 return。
+//   2. 在 before-request hook 里 set 一个 filesystem.File 不会被保存（报
+//      "cannot create an empty file"）。文件必须用 $app.newFilesystem().upload()
+//      写入存储，再把文件名 set 到记录并 saveRecord。
+//   因此：before hook 只做校验；after hook 负责落文件。
+// ---------------------------------------------------------------------------
+
+onRecordBeforeCreateRequest((e) => {
+  if (e.collection.name !== 'conversations') return
+
+  // 内联工具：goja 每个回调独立编译，顶层函数不可见
+  const crc32Bytes = (bytes) => {
+    const table = new Uint32Array(256)
+    for (let i = 0; i < 256; i++) {
+      let c = i
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      table[i] = c >>> 0
+    }
+    let c = 0xffffffff
+    for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const decodeBase64 = (b64) => {
+    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const lookup = (ch) => B64.indexOf(ch)
+    const s = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '')
+    const out = []
+    for (let i = 0; i < s.length; i += 4) {
+      const rem = s.length - i
+      const c0 = lookup(s[i])
+      const c1 = rem > 1 ? lookup(s[i + 1]) : 0
+      const c2 = rem > 2 ? lookup(s[i + 2]) : 0
+      const c3 = rem > 3 ? lookup(s[i + 3]) : 0
+      const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
+      out.push((n >> 16) & 255)
+      if (rem > 2) out.push((n >> 8) & 255)
+      if (rem > 3) out.push(n & 255)
+    }
+    return out
+  }
+
+  const data = $apis.requestInfo(e.httpContext).data || {}
+
+  const off = Number(data.off || 0)
+  if (off !== 0) {
+    throw new BadRequestError('diff must start at offset 0 on create')
+  }
+
+  const diffBytes = decodeBase64(data.diff_cipher)
+  if (crc32Bytes(diffBytes) !== (Number(data.diff_crc) >>> 0)) {
+    throw new BadRequestError('diff corrupted')
+  }
+}, 'conversations')
+
+// create 后落文件：把 diff 字节写入存储，回填 cipher 文件名与 crc/size/title
+onRecordAfterCreateRequest((e) => {
+  if (e.collection.name !== 'conversations') return
+
+  const crc32Bytes = (bytes) => {
+    const table = new Uint32Array(256)
+    for (let i = 0; i < 256; i++) {
+      let c = i
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      table[i] = c >>> 0
+    }
+    let c = 0xffffffff
+    for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const decodeBase64 = (b64) => {
+    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const lookup = (ch) => B64.indexOf(ch)
+    const s = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '')
+    const out = []
+    for (let i = 0; i < s.length; i += 4) {
+      const rem = s.length - i
+      const c0 = lookup(s[i])
+      const c1 = rem > 1 ? lookup(s[i + 1]) : 0
+      const c2 = rem > 2 ? lookup(s[i + 2]) : 0
+      const c3 = rem > 3 ? lookup(s[i + 3]) : 0
+      const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
+      out.push((n >> 16) & 255)
+      if (rem > 2) out.push((n >> 8) & 255)
+      if (rem > 3) out.push(n & 255)
+    }
+    return out
+  }
+
+  const rec = e.record
+  const data = $apis.requestInfo(e.httpContext).data || {}
+  const diffBytes = decodeBase64(data.diff_cipher)
+
+  const fsys = $app.newFilesystem()
+  const filename = rec.id + '_cipher.bin'
+  const key = rec.baseFilesPath() + '/' + filename
+  fsys.upload(diffBytes, key)
+
+  rec.set('cipher', filename)
+  rec.set('crc', crc32Bytes(diffBytes))
+  rec.set('size', diffBytes.length)
+  if (data.title !== undefined) {
+    rec.set('title', String(data.title))
+  }
+  $app.dao().saveRecord(rec)
+}, 'conversations')
+
+// ---------------------------------------------------------------------------
+// 同步引擎：conversations update —— 增量拼接。
+//
+// 自定义字段：base_crc、off、diff_cipher(base64)、diff_crc、new_crc、title。
+// before hook 校验基线/偏移/CRC（失败 throw 409/400，更新中止）；
+// after hook 读旧密文 → concat(prefix, diff) → 写新文件 → 回填 crc/size/title。
+// ---------------------------------------------------------------------------
+
+onRecordBeforeUpdateRequest((e) => {
+  if (e.collection.name !== 'conversations') return
+  const rec = e.record
+
+  // 内联工具：goja 每个回调独立编译，顶层函数不可见
+  const crc32Bytes = (bytes) => {
+    const table = new Uint32Array(256)
+    for (let i = 0; i < 256; i++) {
+      let c = i
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      table[i] = c >>> 0
+    }
+    let c = 0xffffffff
+    for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const decodeBase64 = (b64) => {
+    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const lookup = (ch) => B64.indexOf(ch)
+    const s = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '')
+    const out = []
+    for (let i = 0; i < s.length; i += 4) {
+      const rem = s.length - i
+      const c0 = lookup(s[i])
+      const c1 = rem > 1 ? lookup(s[i + 1]) : 0
+      const c2 = rem > 2 ? lookup(s[i + 2]) : 0
+      const c3 = rem > 3 ? lookup(s[i + 3]) : 0
+      const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
+      out.push((n >> 16) & 255)
+      if (rem > 2) out.push((n >> 8) & 255)
+      if (rem > 3) out.push(n & 255)
+    }
+    return out
+  }
+
+  const data = $apis.requestInfo(e.httpContext).data || {}
+
+  if ((rec.getInt('crc') >>> 0) !== (Number(data.base_crc) >>> 0)) {
+    throw new ApiError(409, 'crc mismatch')
+  }
+
+  const diffBytes = decodeBase64(data.diff_cipher)
+  if (crc32Bytes(diffBytes) !== (Number(data.diff_crc) >>> 0)) {
+    throw new BadRequestError('diff corrupted')
+  }
+
+  const off = Number(data.off || 0)
+  const oldFile = rec.getString('cipher')
+  let oldLen = 0
+  if (oldFile) {
+    const fsys = $app.newFilesystem()
+    const reader = fsys.getFile(rec.baseFilesPath() + '/' + oldFile)
+    oldLen = reader.size()
+    reader.close()
+  }
+
+  if (off > oldLen) {
+    throw new ApiError(409, 'offset beyond base')
+  }
+}, 'conversations')
+
+// update 后落文件：读旧密文 → concat(prefix, diff) → 写新文件 → 回填
+onRecordAfterUpdateRequest((e) => {
+  if (e.collection.name !== 'conversations') return
+
+  const crc32Bytes = (bytes) => {
+    const table = new Uint32Array(256)
+    for (let i = 0; i < 256; i++) {
+      let c = i
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+      table[i] = c >>> 0
+    }
+    let c = 0xffffffff
+    for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+  const decodeBase64 = (b64) => {
+    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    const lookup = (ch) => B64.indexOf(ch)
+    const s = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '')
+    const out = []
+    for (let i = 0; i < s.length; i += 4) {
+      const rem = s.length - i
+      const c0 = lookup(s[i])
+      const c1 = rem > 1 ? lookup(s[i + 1]) : 0
+      const c2 = rem > 2 ? lookup(s[i + 2]) : 0
+      const c3 = rem > 3 ? lookup(s[i + 3]) : 0
+      const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
+      out.push((n >> 16) & 255)
+      if (rem > 2) out.push((n >> 8) & 255)
+      if (rem > 3) out.push(n & 255)
+    }
+    return out
+  }
+
+  const rec = e.record
+  const data = $apis.requestInfo(e.httpContext).data || {}
+  const off = Number(data.off || 0)
+  const diffBytes = decodeBase64(data.diff_cipher)
+
+  // 读旧密文（before hook 校验时未被改动，此处仍是旧文件）。
+  // 必须读进 Uint8Array：blob.Reader.read(Array) 不会写入，readerToString 会按 UTF-8
+  // 解码而损坏高位字节（密文是任意二进制），只有 read(Uint8Array) 是二进制安全的。
+  const fsys = $app.newFilesystem()
+  const oldFile = rec.getString('cipher')
+  let oldBytes = new Uint8Array(0)
+  if (oldFile) {
+    const reader = fsys.getFile(rec.baseFilesPath() + '/' + oldFile)
+    const size = reader.size()
+    const buf = new Uint8Array(size)
+    const n = reader.read(buf)
+    reader.close()
+    oldBytes = n >= size ? buf : buf.subarray(0, n)
+  }
+
+  const prefix = Array.from(oldBytes.subarray(0, off))
+  const newBytes = prefix.concat(diffBytes)
+
+  if (crc32Bytes(newBytes) !== (Number(data.new_crc) >>> 0)) {
+    throw new BadRequestError('apply mismatch')
+  }
+
+  const filename = rec.id + '_cipher.bin'
+  const key = rec.baseFilesPath() + '/' + filename
+  fsys.upload(newBytes, key)
+
+  rec.set('cipher', filename)
+  rec.set('crc', Number(data.new_crc) >>> 0)
+  rec.set('size', newBytes.length)
+  if (data.title !== undefined) {
+    rec.set('title', String(data.title))
+  }
+  $app.dao().saveRecord(rec)
+}, 'conversations')
+
+
+// ---------------------------------------------------------------------------
 // 第三方网关转发
 //
 //   POST /api/llm/forward
@@ -190,7 +491,7 @@ routerAdd('POST', '/api/llm/forward', (c) => {
 
   const headers = {
     'Content-Type': 'application/json',
-    Accept: 'text/event-stream',
+    'Accept': 'text/event-stream',
   }
   if (apiKey) {
     if (protocol === 'anthropic') {

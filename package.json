@@ -11,11 +11,10 @@
     "type": "tsc -p tsconfig.json",
     "lint": "oxlint src rspack.config.ts",
     "format": "oxfmt --write .",
-    "test:e2e": "node e2e/realtime.mjs",
-    "test:wipe": "node e2e/wipe.spec.mjs",
-    "deploy:copy": "node scripts/copy-to-pocketbase.mjs",
-    "test:unlock": "node e2e/unlock-guard.mjs",
-    "test:input": "node e2e/input-import.mjs"
+    "test:smoke": "node e2e/smoke.mjs",
+    "test:multi": "node e2e/multi.mjs",
+    "test:pwd": "node e2e/pwd.mjs",
+    "deploy:copy": "node scripts/copy-to-pocketbase.mjs"
   },
   "dependencies": {
     "@types/katex": "^0.16.5",

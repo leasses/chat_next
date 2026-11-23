@@ -56,10 +56,10 @@ export async function deriveKey(password: string, saltHex: string): Promise<Cryp
     encoder.encode(password),
     { name: 'PBKDF2' },
     false,
-    ['deriveKey']
+    ['deriveBits']
   )
 
-  return crypto.subtle.deriveKey(
+  const bits = await crypto.subtle.deriveBits(
     {
       name: 'PBKDF2',
       salt,
@@ -67,8 +67,27 @@ export async function deriveKey(password: string, saltHex: string): Promise<Cryp
       hash: 'SHA-256'
     },
     keyMaterial,
+    KEY_LENGTH
+  )
+  return crypto.subtle.importKey('raw', bits, { name: 'AES-GCM', length: KEY_LENGTH }, true, [
+    'encrypt',
+    'decrypt',
+  ])
+}
+
+/** 把主密钥导出为 base64 原始字节，供 sessionStorage 暂存（刷新免重新解锁） */
+export async function exportMasterKey(key: CryptoKey): Promise<string> {
+  const raw = await crypto.subtle.exportKey('raw', key)
+  return arrayBufferToBase64(raw)
+}
+
+/** 从 sessionStorage 暂存的 base64 原始字节还原主密钥 */
+export async function importMasterKey(rawBase64: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey(
+    'raw',
+    base64ToArrayBuffer(rawBase64),
     { name: 'AES-GCM', length: KEY_LENGTH },
-    false, // not extractable
+    true,
     ['encrypt', 'decrypt']
   )
 }

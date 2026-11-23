@@ -4,7 +4,7 @@
  */
 import { decryptJSON, encryptJSON } from './crypto.js'
 import { currentUser, getSecretRecord, upsertSecret, deleteSecretRecord } from './pb.js'
-import { getKey } from './syncEngine.js'
+import { getMasterKey } from './syncEngine.js'
 import {
   setGatewayProtocol,
   setProviderBaseUrl,
@@ -40,7 +40,7 @@ const snapshot = (apiKey: string | null): SecretPayload => {
  */
 export async function loadSecretIntoMemory(): Promise<void> {
   const user = currentUser()
-  const key = getKey()
+  const key = getMasterKey()
   if (!user || !key) {
     return
   }
@@ -74,7 +74,7 @@ export async function loadSecretIntoMemory(): Promise<void> {
 
 export async function pushSecret(apiKey: string | null): Promise<void> {
   const user = currentUser()
-  const key = getKey()
+  const key = getMasterKey()
   if (!user || !key) {
     return
   }

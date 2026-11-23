@@ -38,16 +38,22 @@ export function getPbUrl(): string {
 /** users 集合上存放 KDF salt 的字段名 */
 export const SALT_FIELD = 'crypto_salt'
 
-/**
- * users.username 是 PocketBase 内置字段，格式只允许字母/数字/下划线，不能是邮箱。
- * 本应用只用邮箱登录（集合已设 allowUsernameAuth=false），所以注册时交给后端自动生成。 */
+export type AuthUser = {
+  id: string
+  email: string
+  crypto_salt?: string
+}
 
+/** conversations 记录（服务端视角）。cipher 是 file 字段的文件名。 */
 export type ConvRecord = {
   id: string
   user: string
-  conversation_id: string
-  rev: number
+  cid: string
   cipher: string
+  crc: number
+  size: number
+  title: string
+  updated: string
 }
 
 export type SecretRecord = {
@@ -56,14 +62,13 @@ export type SecretRecord = {
   cipher: string
 }
 
-export type AuthUser = {
-  id: string
-  email: string
-  crypto_salt?: string
-}
-
 export function currentUser(): AuthUser | null {
   return pb.authStore.isValid ? (pb.authStore.record as unknown as AuthUser) : null
+}
+
+/** PocketBase 返回的错误是否表示「未认证 / token 已失效」 */
+export function isUnauthorized(error: unknown): boolean {
+  return (error as { status?: number } | null)?.status === 401
 }
 
 // ---------- users / salt ----------
@@ -77,7 +82,6 @@ export async function requestEmailCode(email: string): Promise<void> {
 }
 
 export async function signUp(email: string, password: string, code: string): Promise<AuthUser> {
-  // 不传 username：由 PocketBase 生成，登录只用邮箱；code 由服务端 hook 校验并摘除
   await pb.collection('users').create({
     email,
     password,
@@ -110,118 +114,148 @@ export async function overwriteSalt(userId: string, salt: string): Promise<void>
   pb.authStore.save(pb.authStore.token, { ...pb.authStore.record, [SALT_FIELD]: salt } as never)
 }
 
-// ---------- conversations ----------
-
-export async function listConversations(userId: string, since: number): Promise<ConvRecord[]> {
-  return (await pb.collection('conversations').getFullList({
-    filter: pb.filter('user = {:user} && rev > {:since}', { user: userId, since }),
-    sort: 'rev',
-  })) as unknown as ConvRecord[]
-}
-
-export async function findConversation(userId: string, cid: string): Promise<ConvRecord | null> {
-  const items = (await pb.collection('conversations').getList(1, 1, {
-    filter: pb.filter('user = {:user} && conversation_id = {:cid}', { user: userId, cid }),
-  })) as unknown as { items: ConvRecord[] }
-  return items.items[0] ?? null
-}
-
-/** 按 (user, conversation_id) 幂等写入；存在则更新，否则创建。 */
-export async function upsertConversation(
-  userId: string,
-  cid: string,
-  cipher: string,
-  rev: number
-): Promise<void> {
-  const existing = await findConversation(userId, cid)
-  if (existing) {
-    if (existing.rev >= rev) {
-      return // 服务端已更新，跳过（拉取逻辑会取到新数据）
-    }
-    await pb.collection('conversations').update(existing.id, { cipher, rev })
-  } else {
-    await pb.collection('conversations').create({ user: userId, conversation_id: cid, cipher, rev })
-  }
-}
-
-export async function deleteConversationByCid(userId: string, cid: string): Promise<void> {
-  const existing = await findConversation(userId, cid)
-  if (existing) {
-    await pb.collection('conversations').delete(existing.id)
-  }
-}
-
-// ---------- diffs（流式增量） ----------
-
 /**
- * 增量记录。字段命名受 PocketBase 限制：
- * off 是保留字（不能用），数字字段 0 会被判为“缺省”，因此偏移存成 off+1。
+ * 修改密码。PocketBase 在密码变更时轮换记录级 tokenKey，所有旧 token 立即验签失败；
+ * 服务端 users update hook 检测到 tokenKey 变化会删除该用户全部 conversations。
  */
-export type DiffRecord = {
-  id: string
-  user: string
-  cid: string
-  ts: number
-  /** 实际偏移 = delta_from - 1 */
-  delta_from: number
-  diff: string
-  crc: number
-  total_len: number
-}
-
-export const toDeltaFrom = (off: number): number => off + 1
-export const fromDeltaFrom = (value: number): number => value - 1
-
-/** 拉取某会话在 since 之后的增量（按 ts 升序） */
-export async function listDiffs(userId: string, cid: string, since: number): Promise<DiffRecord[]> {
-  return (await pb.collection('diffs').getFullList({
-    filter: pb.filter('user = {:user} && cid = {:cid} && ts > {:since}', {
-      user: userId,
-      cid,
-      since,
-    }),
-    sort: 'ts',
-  })) as unknown as DiffRecord[]
-}
-
-/** 拉取该用户所有会话在 since 之后的增量，用于首屏一次性对齐 */
-export async function listAllDiffs(userId: string, since: number): Promise<DiffRecord[]> {
-  return (await pb.collection('diffs').getFullList({
-    filter: pb.filter('user = {:user} && ts > {:since}', { user: userId, since }),
-    sort: 'ts',
-  })) as unknown as DiffRecord[]
-}
-
-/** 写入一条增量；ts 由调用方保证单调（同一会话用 Date.now()） */
-export async function createDiff(record: {
-  userId: string
-  cid: string
-  ts: number
-  off: number
-  diff: string
-  crc: number
-  len: number
-}): Promise<void> {
-  await pb.collection('diffs').create({
-    user: record.userId,
-    cid: record.cid,
-    ts: record.ts,
-    delta_from: toDeltaFrom(record.off),
-    diff: record.diff,
-    crc: record.crc,
-    total_len: record.len,
+export async function changePassword(
+  oldPassword: string,
+  newPassword: string
+): Promise<void> {
+  const user = currentUser()
+  if (!user) {
+    throw new Error('not authenticated')
+  }
+  await pb.collection('users').update(user.id, {
+    oldPassword,
+    password: newPassword,
+    passwordConfirm: newPassword,
   })
 }
 
-/** 删除会话时一并清理其增量链 */
-export async function deleteDiffsByCid(userId: string, cid: string): Promise<void> {
-  const records = (await pb.collection('diffs').getFullList({
-    filter: pb.filter('user = {:user} && cid = {:cid}', { user: userId, cid }),
-    fields: 'id',
-  })) as unknown as { id: string }[]
-  for (const record of records) {
-    await pb.collection('diffs').delete(record.id)
+// ---------- conversations：摘要 / 拉取 ----------
+
+export type ConvSummary = Pick<ConvRecord, 'id' | 'cid' | 'title' | 'updated' | 'crc' | 'size'>
+
+/** 启动时只拉摘要（不含密文文件内容） */
+export async function listConversationSummaries(): Promise<ConvSummary[]> {
+  const items = (await pb.collection('conversations').getFullList({
+    fields: 'id,cid,title,updated,crc,size',
+    sort: '-updated',
+  })) as unknown as ConvSummary[]
+  return items
+}
+
+/** 某 cid 的元信息（含 record id / crc / size）；不存在返回 null */
+export async function findConversationByCid(cid: string): Promise<ConvSummary | null> {
+  const list = (await pb.collection('conversations').getList(1, 1, {
+    filter: pb.filter('cid = {:cid}', { cid }),
+    fields: 'id,cid,title,updated,crc,size',
+  })) as unknown as { items: ConvSummary[] }
+  return list.items[0] ?? null
+}
+
+/** 密文下载地址（file 字段） */
+export function conversationFileUrl(recordId: string, filename: string): string {
+  return `${pb.baseUrl}/api/files/conversations/${recordId}/${encodeURIComponent(filename)}`
+}
+
+/**
+ * 下载密文。base 存在时用 Range 只取尾部增量，否则全量。
+ * 返回本次新增的字节（调用方负责 concat 前缀）。
+ */
+export async function downloadCipher(
+  record: ConvSummary,
+  baseLength: number
+): Promise<Uint8Array> {
+  const full = (await pb.collection('conversations').getOne(record.id, {
+    fields: 'id,cipher,size',
+  })) as unknown as { cipher: string; size: number }
+  const filename = full.cipher
+  if (!filename) {
+    return new Uint8Array(0)
   }
+  const url = conversationFileUrl(record.id, filename)
+  // base 落后才增量拉取；已对齐或更长为空
+  if (baseLength >= record.size) {
+    return new Uint8Array(0)
+  }
+  const range = baseLength > 0 ? `bytes=${baseLength}-` : undefined
+  return fetchCipher(url, range)
+}
+
+async function fetchCipher(url: string, range?: string): Promise<Uint8Array> {
+  const headers: Record<string, string> = {}
+  if (pb.authStore.token) {
+    headers.Authorization = `Bearer ${pb.authStore.token}`
+  }
+  if (range) {
+    headers.Range = range
+  }
+  const response = await fetch(url, { headers })
+  if (response.status === 401) {
+    const err = new Error('unauthorized') as Error & { status?: number }
+    err.status = 401
+    throw err
+  }
+  // Range 越界：服务端可能回 416，说明没有新字节
+  if (response.status === 416) {
+    return new Uint8Array(0)
+  }
+  if (!response.ok) {
+    throw new Error(`cipher download failed: HTTP ${response.status}`)
+  }
+  const buffer = await response.arrayBuffer()
+  return new Uint8Array(buffer)
+}
+
+// ---------- conversations：推送 ----------
+
+type PushPayload = {
+  cid: string
+  baseCrc: number
+  off: number
+  diffCipher: string
+  diffCrc: number
+  newCrc: number
+  title: string
+}
+
+/** 首次上传：POST，off 必须为 0，diff 即整段密文 */
+export async function createConversation(
+  userId: string,
+  payload: PushPayload
+): Promise<{ id: string }> {
+  const record = (await pb.collection('conversations').create({
+    user: userId,
+    cid: payload.cid,
+    off: payload.off,
+    diff_cipher: payload.diffCipher,
+    diff_crc: payload.diffCrc,
+    new_crc: payload.newCrc,
+    title: payload.title,
+  })) as unknown as { id: string }
+  return { id: record.id }
+}
+
+/** 增量更新：PATCH，服务端按 off 拼接 */
+export async function updateConversation(
+  recordId: string,
+  payload: PushPayload
+): Promise<void> {
+  await pb.collection('conversations').update(recordId, {
+    cid: payload.cid,
+    base_crc: payload.baseCrc,
+    off: payload.off,
+    diff_cipher: payload.diffCipher,
+    diff_crc: payload.diffCrc,
+    new_crc: payload.newCrc,
+    title: payload.title,
+  })
+}
+
+export async function deleteConversation(recordId: string): Promise<void> {
+  await pb.collection('conversations').delete(recordId)
 }
 
 // ---------- secrets (API Key 密文) ----------
@@ -251,9 +285,8 @@ export async function deleteSecretRecord(userId: string): Promise<void> {
 
 // ---------- 清空重建 ----------
 
-/** 删除该用户在服务端的全部加密数据（忘记密码/重置流程用）。 */
 /**
- * 清空该用户在服务端的全部同步数据（conversations + diffs + secrets）。
+ * 清空该用户在服务端的全部同步数据（conversations + secrets）。
  * 导入/删除全部/重置密码后必须调用：否则本地已不存在的数据仍留在服务端，
  * 下一次同步会被当成「远端更新」拉回来，状态彻底错乱。
  *
@@ -263,19 +296,13 @@ export async function wipeServerData(
   userId: string,
   options: { keepSecret?: boolean } = {}
 ): Promise<void> {
-  // 先删增量再删全量：diff 依赖 conversation，顺序反了会残留孤儿记录
-  const diffs = (await pb.collection('diffs').getFullList({
+  const convs = (await pb.collection('conversations').getFullList({
     filter: pb.filter('user = {:user}', { user: userId }),
     fields: 'id',
   })) as unknown as { id: string }[]
-  for (const rec of diffs) {
-    await pb.collection('diffs').delete(rec.id)
-  }
-
-  for (const rec of await listConversations(userId, 0)) {
+  for (const rec of convs) {
     await pb.collection('conversations').delete(rec.id)
   }
-
   if (!options.keepSecret) {
     await deleteSecretRecord(userId)
   }

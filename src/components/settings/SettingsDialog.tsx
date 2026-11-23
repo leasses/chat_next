@@ -209,11 +209,12 @@ const useHistoryDelete = () => {
   }
 }
 
-/** 账号与同步：锁定、退出登录、清空加密数据并重建（忘记密码的唯一出路） */
+/** 账号与同步：修改密码、锁定、退出登录、清空加密数据并重建（忘记密码的唯一出路） */
 const AccountSection = () => {
   const t = useTranslate()
   // 同步状态是模块级值，需要轮询才能在界面上反映变化
   const [sync, setSync] = useState({ realtime: false, pending: 0 })
+  const [pwdOpen, setPwdOpen] = useState(false)
   useEffect(() => {
     const tick = () => setSync({ realtime: syncState.realtime, pending: syncState.pending })
     tick()
@@ -232,6 +233,21 @@ const AccountSection = () => {
             variant="outlined"
             size="m"
             className={styles.cellButton}
+            onClick={() => setPwdOpen(true)}
+          >
+            {t('changePasswordAction')}
+          </Button>
+        }
+      />
+      <SettingCell
+        label={t('lockAction')}
+        description={t('lockDescription')}
+        status={null}
+        action={
+          <Button
+            variant="outlined"
+            size="m"
+            className={styles.cellButton}
             onClick={() => {
               closeSettings()
               actions.lock()
@@ -242,7 +258,7 @@ const AccountSection = () => {
         }
       />
       <SettingCell
-        label={t('lockDescription')}
+        label={t('logoutAction')}
         status={null}
         action={
           <Button
@@ -266,7 +282,98 @@ const AccountSection = () => {
         }
       />
       <DiagnosticsCell />
+      {pwdOpen ? <ChangePasswordDialog onClose={() => setPwdOpen(false)} /> : null}
     </>
+  )
+}
+
+/** 修改密码：改密后服务端清空该用户全部会话，本地 base 清空、sessions 明文保留 */
+const ChangePasswordDialog = ({ onClose }: { onClose: () => void }) => {
+  const t = useTranslate()
+  const [oldPassword, setOldPassword] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [confirm, setConfirm] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const submit = async () => {
+    if (busy) {
+      return
+    }
+    if (newPassword.length < 8) {
+      setError(t('errPasswordShort'))
+      return
+    }
+    if (newPassword !== confirm) {
+      setError(t('authPasswordMismatch'))
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      await actions.changePassword(oldPassword, newPassword)
+      onClose()
+    } catch {
+      setError(t('changePasswordFailed'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal
+      title={t('changePasswordTitle')}
+      onClose={() => {
+        if (!busy) {
+          onClose()
+        }
+      }}
+      footer={
+        <>
+          <Button variant="outlined" disabled={busy} onClick={onClose}>
+            {t('cancel')}
+          </Button>
+          <Button variant="primary" disabled={busy} onClick={() => void submit()}>
+            {busy ? t('changePasswordRunning') : t('confirm')}
+          </Button>
+        </>
+      }
+    >
+      <div className={styles.importConfirmText}>{t('changePasswordNotice')}</div>
+      <div className={styles.text}>
+        <input
+          className={styles.description}
+          type="password"
+          placeholder={t('changePasswordOld')}
+          value={oldPassword}
+          disabled={busy}
+          autoComplete="current-password"
+          onChange={(event) => setOldPassword(event.target.value)}
+          style={{ width: '100%', marginTop: 8 }}
+        />
+        <input
+          className={styles.description}
+          type="password"
+          placeholder={t('changePasswordNew')}
+          value={newPassword}
+          disabled={busy}
+          autoComplete="new-password"
+          onChange={(event) => setNewPassword(event.target.value)}
+          style={{ width: '100%', marginTop: 8 }}
+        />
+        <input
+          className={styles.description}
+          type="password"
+          placeholder={t('authConfirmPassword')}
+          value={confirm}
+          disabled={busy}
+          autoComplete="new-password"
+          onChange={(event) => setConfirm(event.target.value)}
+          style={{ width: '100%', marginTop: 8 }}
+        />
+      </div>
+      {error ? <div className={styles.error}>{error}</div> : null}
+    </Modal>
   )
 }
 

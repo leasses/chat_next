@@ -3,7 +3,7 @@ import { syncHooks } from './syncHooks.js'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
-const DB_VERSION = 11
+const DB_VERSION = 12
 
 /** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
 export type StoredFile = {
@@ -31,21 +31,28 @@ interface ChatDB extends DBSchema {
   sessionsStaging: { key: string; value: Session }
   filesStaging: { key: string; value: StoredFile }
   /**
-   * 流式同步的本地基线：每个会话保存上一次成功同步的完整密文与时间戳。
-   * 写入时与明文一起原子提交，保证「密文基线」和「明文」永远指向同一版本。
+   * 同步基线：每个会话保存服务端权威密文与 crc。
+   * 与明文一起原子提交，保证「密文基线」和「明文」永远指向同一版本。
+   *   recordId 服务端 PB 记录 id（首次 create 后获得）
+   *   cid      业务标识（key）
+   *   cipher  完整密文（二进制）
+   *   crc     完整密文 CRC32
+   *   updated 本地记录的同步时间戳（仅用于排序/调试）
    */
-  syncBaseline: { key: string; value: SyncBaseline }
+  base: { key: string; value: SyncBase }
 }
 
-export type SyncBaseline = {
-  /** conversation_id */
-  id: string
+export type SyncBase = {
+  /** conversation_id（业务 cid，也是本表主键） */
+  cid: string
+  /** 服务端 PB 记录 id；尚未 create 时为 null */
+  recordId: string | null
   /** 已同步的完整密文（二进制） */
   cipher: Uint8Array
-  /** 该版本对应的时间戳，同时作为 diff 的 ts */
-  ts: number
-  /** 完整密文的 CRC32，冲突检测用 */
+  /** 完整密文的 CRC32，与服务端 crc 对齐 */
   crc: number
+  /** 本地同步时间（毫秒） */
+  updated: number
 }
 
 let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
@@ -79,11 +86,18 @@ const getDB = () =>
         'files',
         'sessionsStaging',
         'filesStaging',
-        'syncBaseline',
       ] as const) {
         if (!db.objectStoreNames.contains(name)) {
           db.createObjectStore(name, { keyPath: 'id' })
         }
+      }
+      // 同步基线以 cid 为主键（业务标识），与服务端 recordId 解耦
+      if (!db.objectStoreNames.contains('base')) {
+        db.createObjectStore('base', { keyPath: 'cid' })
+      }
+      // 旧版 ts 基线已废弃，清掉避免残留
+      if ((db.objectStoreNames as DOMStringList).contains('syncBaseline')) {
+        db.deleteObjectStore('syncBaseline' as never)
       }
       const summaries = db.objectStoreNames.contains('sessionSummaries')
         ? tx.objectStore('sessionSummaries')
@@ -101,17 +115,36 @@ const getDB = () =>
 export const loadSessionSummaries = async (): Promise<SessionSummary[]> =>
   (await (await getDB()).getAll('sessionSummaries')).map(toSessionSummary)
 
+/**
+ * 写入远端摘要占位（无本地明文）。用于「别的设备新建的会话」：列表里能看到标题，
+ * 用户点开时再 pullOne 拉密文。不写 sessions 行，避免伪造空会话。
+ */
+export const putRemoteSummary = async (summary: SessionSummary): Promise<void> => {
+  const existing = await (await getDB()).get('sessionSummaries', summary.id)
+  if (existing) {
+    await (await getDB()).put('sessionSummaries', {
+      ...existing,
+      title: summary.title,
+      updatedAt: summary.updatedAt,
+    })
+    return
+  }
+  await (await getDB()).put('sessionSummaries', {
+    ...summary,
+    fileIds: [],
+  })
+}
+
 export const loadSession = async (id: string): Promise<Session | undefined> =>
   (await getDB()).get('sessions', id)
 
 export const saveSession = async (
   session: Session,
-  files: StoredFile[] = [],
-  baseline?: SyncBaseline
+  files: StoredFile[] = []
 ): Promise<void> => {
   const summary = storedSummary(session)
   const tx = (await getDB()).transaction(
-    baseline ? ['sessions', 'sessionSummaries', 'files', 'syncBaseline'] : ['sessions', 'sessionSummaries', 'files'],
+    ['sessions', 'sessionSummaries', 'files'],
     'readwrite'
   )
   await Promise.all([
@@ -122,9 +155,6 @@ export const saveSession = async (
         }
         await tx.objectStore('sessions').put(session)
         await tx.objectStore('sessionSummaries').put(summary)
-        if (baseline && tx.objectStoreNames.contains('syncBaseline')) {
-          await tx.objectStore('syncBaseline').put(baseline)
-        }
       } catch (error) {
         abortTransaction(tx)
         throw error
@@ -136,28 +166,27 @@ export const saveSession = async (
   syncHooks.onSaved(session.id)
 }
 
-// ---------- 同步基线 ----------
+// ---------- 同步基线（base） ----------
 
-export const loadBaseline = async (cid: string): Promise<SyncBaseline | undefined> =>
-  (await getDB()).get('syncBaseline', cid)
+export const loadBase = async (cid: string): Promise<SyncBase | undefined> =>
+  (await getDB()).get('base', cid)
 
-export const saveBaseline = async (baseline: SyncBaseline): Promise<void> => {
-  await (await getDB()).put('syncBaseline', baseline)
+export const loadAllBases = async (): Promise<SyncBase[]> => (await getDB()).getAll('base')
+
+export const saveBase = async (base: SyncBase): Promise<void> => {
+  await (await getDB()).put('base', base)
 }
 
-/** 清空全部密文基线：云端数据被整体清空后必须重建，否则旧基线会对不上 */
-export const clearAllBaselines = async (): Promise<void> => {
-  await (await getDB()).clear('syncBaseline')
+/** 清空全部密文基线：改密/云端清空后必须重建，否则旧基线会对不上 */
+export const clearAllBases = async (): Promise<void> => {
+  await (await getDB()).clear('base')
 }
 
 /** 拉取落库：会话明文与远端密文基线一起写，保证两者一致 */
-export const savePulledWithBaseline = async (
-  session: Session,
-  baseline: SyncBaseline
-): Promise<void> => {
+export const savePulledWithBase = async (session: Session, base: SyncBase): Promise<void> => {
   const summary = storedSummary(session)
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'syncBaseline'],
+    ['sessions', 'sessionSummaries', 'base'],
     'readwrite'
   )
   await Promise.all([
@@ -165,7 +194,7 @@ export const savePulledWithBaseline = async (
       try {
         await tx.objectStore('sessions').put(session)
         await tx.objectStore('sessionSummaries').put(summary)
-        await tx.objectStore('syncBaseline').put(baseline)
+        await tx.objectStore('base').put(base)
       } catch (error) {
         abortTransaction(tx)
         throw error
@@ -196,7 +225,7 @@ export const savePulledSession = async (session: Session): Promise<void> => {
 /** 清空全部本地聊天数据（退出登录时使用；附件原件一并清理，密文仍保留在服务端） */
 export const wipeLocal = async (): Promise<void> => {
   const tx = (await getDB()).transaction(
-    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'syncBaseline'],
+    ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging', 'base'],
     'readwrite'
   )
   await Promise.all([
@@ -205,7 +234,7 @@ export const wipeLocal = async (): Promise<void> => {
     tx.objectStore('files').clear(),
     tx.objectStore('sessionsStaging').clear(),
     tx.objectStore('filesStaging').clear(),
-    tx.objectStore('syncBaseline').clear(),
+    tx.objectStore('base').clear(),
     tx.done,
   ])
 }

@@ -3,7 +3,14 @@ import { createId } from '../../utils/id.js'
 import { error as logError, info } from '../../lib/logger.js'
 import { endpointFor, isCustomReady, useProvider } from '../provider.js'
 import { forwardToGateway } from '../../lib/gateway.js'
-import { activateSession, flushNow, onRemoteChange, wipeRemoteData } from '../../lib/syncEngine.js'
+import {
+  activateSession,
+  flushNow,
+  onRemoteChange,
+  pullOne,
+  setCurrentCid,
+  wipeRemoteData,
+} from '../../lib/syncEngine.js'
 import { ApiError, streamMessage } from '../api/client.js'
 import type {
   ChatModel,
@@ -373,7 +380,17 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
         return
       }
       if (!stored) {
-        throw new Error(`Session ${id} is missing from local storage`)
+        // 本地只有远端摘要占位（别的设备新建的会话）：先拉密文解密，再落库
+        await pullOne(id)
+        const pulled = await db.loadSession(id)
+        if (!pulled) {
+          throw new Error(`Session ${id} is missing from local storage`)
+        }
+        const normalized = settleInterrupted(normalizeSession(pulled))
+        touchSession(id)
+        set((state) => ({ sessionCache: { ...state.sessionCache, [id]: normalized } }))
+        trimSessionCache()
+        return
       }
       const settled = settleInterrupted(normalizeSession(stored))
       // 读取期间可能已在列表重命名，保留最新元数据，不能让旧读取覆盖它。
@@ -1381,6 +1398,12 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
     window.setTimeout(flushNow, 400)
   }
 }
+// 当前会话变更通知同步引擎：realtime 只对「打开的会话」主动拉正文，其它懒加载
+useChatStore.subscribe((state, previous) => {
+  if (state.activeId !== previous.activeId) {
+    setCurrentCid(state.activeId)
+  }
+})
 // 供 e2e 测试读取内存状态（不含密钥等敏感数据）
 if (typeof window !== 'undefined') {
   ;(window as unknown as Record<string, unknown>).__ds_debug = { get }
