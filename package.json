@@ -11,12 +11,14 @@
     "type": "tsc -p tsconfig.json",
     "lint": "oxlint src rspack.config.ts",
     "format": "oxfmt --write .",
-    "test:smoke": "node e2e/smoke.mjs",
-    "test:multi": "node e2e/multi.mjs",
-    "test:pwd": "node e2e/pwd.mjs",
     "deploy:copy": "node scripts/copy-to-pocketbase.mjs",
-    "test:full": "node e2e/full.mjs",
-    "test:sync": "node e2e/full.mjs --skip-s4"
+    "test:e2e": "node e2e/run-all.mjs",
+    "test:e2e:chat": "node e2e/chat.mjs",
+    "test:e2e:settings": "node e2e/settings.mjs",
+    "test:e2e:forgot": "node e2e/forgot.mjs",
+    "test:e2e:sync": "node e2e/sync.mjs",
+    "test:e2e:edge": "node e2e/edge.mjs",
+    "test:e2e:monkey": "node e2e/monkey.mjs"
   },
   "dependencies": {
     "@types/katex": "^0.16.5",
