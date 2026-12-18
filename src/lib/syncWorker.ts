@@ -67,6 +67,8 @@ export const resetWorker = (): Promise<void> =>
   worker ? call<{ ok: boolean }>({ op: 'reset' }).then(() => undefined) : Promise.resolve()
 
 export type DiffResult = {
+  /** 密文与服务端基线完全一致时 true（只动了 UI 状态），此时应跳过上传 */
+  unchanged?: boolean
   off: number
   diffCipher: Uint8Array
   newCipher: Uint8Array
@@ -93,9 +95,17 @@ export const computeDiff = (
 export const encryptPlain = (cid: string, plain: string): Promise<{ cipher: Uint8Array; crc: number }> =>
   call<{ cipher: Uint8Array; crc: number }>({ op: 'encrypt', cid, plain })
 
-/** 解密整段密文 → 明文 JSON 字符串 */
-export const decryptCipher = (cid: string, cipher: Uint8Array): Promise<{ plain: string }> => {
+/** 解密整段密文 → 明文 JSON 字符串（同时回传密文 crc，供调用方与服务端记录核对） */
+export const decryptCipher = (cid: string, cipher: Uint8Array): Promise<{ plain: string; crc: number }> => {
   // 同样复制再转移，避免 detach 调用方的密文（例如 base.cipher）
   const copy = cipher.slice()
-  return call<{ plain: string }>({ op: 'decrypt', cid, cipher: copy }, [copy.buffer as ArrayBuffer])
+  return call<{ plain: string; crc: number }>({ op: 'decrypt', cid, cipher: copy }, [
+    copy.buffer as ArrayBuffer,
+  ])
+}
+
+/** 只算 crc32（Worker 线程里算，主线程不卡） */
+export const cipherCrc = (bytes: Uint8Array): Promise<{ crc: number }> => {
+  const copy = bytes.slice()
+  return call<{ crc: number }>({ op: 'crc', bytes: copy }, [copy.buffer as ArrayBuffer])
 }

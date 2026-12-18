@@ -226,21 +226,25 @@ onRecordBeforeCreateRequest((e) => {
     for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
     return (c ^ 0xffffffff) >>> 0
   }
+  // 用 Uint8Array 而非普通数组：大会话密文有 8MB，goja 里逐字节 push 会退化成
+  // 装箱数字数组，解码 + 拼接 + CRC + 落盘合计要 15 秒以上。
   const decodeBase64 = (b64) => {
     const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
     const lookup = (ch) => B64.indexOf(ch)
     const s = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '')
-    const out = []
-    for (let i = 0; i < s.length; i += 4) {
-      const rem = s.length - i
+    const len = s.length
+    const out = new Uint8Array(Math.floor((len * 3) / 4))
+    let o = 0
+    for (let i = 0; i < len; i += 4) {
+      const rem = len - i
       const c0 = lookup(s[i])
       const c1 = rem > 1 ? lookup(s[i + 1]) : 0
       const c2 = rem > 2 ? lookup(s[i + 2]) : 0
       const c3 = rem > 3 ? lookup(s[i + 3]) : 0
       const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
-      out.push((n >> 16) & 255)
-      if (rem > 2) out.push((n >> 8) & 255)
-      if (rem > 3) out.push(n & 255)
+      if (o < out.length) out[o++] = (n >> 16) & 255
+      if (rem > 2 && o < out.length) out[o++] = (n >> 8) & 255
+      if (rem > 3 && o < out.length) out[o++] = n & 255
     }
     return out
   }
@@ -273,21 +277,25 @@ onRecordAfterCreateRequest((e) => {
     for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
     return (c ^ 0xffffffff) >>> 0
   }
+  // 用 Uint8Array 而非普通数组：大会话密文有 8MB，goja 里逐字节 push 会退化成
+  // 装箱数字数组，解码 + 拼接 + CRC + 落盘合计要 15 秒以上。
   const decodeBase64 = (b64) => {
     const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
     const lookup = (ch) => B64.indexOf(ch)
     const s = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '')
-    const out = []
-    for (let i = 0; i < s.length; i += 4) {
-      const rem = s.length - i
+    const len = s.length
+    const out = new Uint8Array(Math.floor((len * 3) / 4))
+    let o = 0
+    for (let i = 0; i < len; i += 4) {
+      const rem = len - i
       const c0 = lookup(s[i])
       const c1 = rem > 1 ? lookup(s[i + 1]) : 0
       const c2 = rem > 2 ? lookup(s[i + 2]) : 0
       const c3 = rem > 3 ? lookup(s[i + 3]) : 0
       const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
-      out.push((n >> 16) & 255)
-      if (rem > 2) out.push((n >> 8) & 255)
-      if (rem > 3) out.push(n & 255)
+      if (o < out.length) out[o++] = (n >> 16) & 255
+      if (rem > 2 && o < out.length) out[o++] = (n >> 8) & 255
+      if (rem > 3 && o < out.length) out[o++] = n & 255
     }
     return out
   }
@@ -302,7 +310,9 @@ onRecordAfterCreateRequest((e) => {
   fsys.upload(diffBytes, key)
 
   rec.set('cipher', filename)
-  rec.set('crc', crc32Bytes(diffBytes))
+  // diff_crc 已在 before hook 校验过等于 crc32(diffBytes)，这里直接复用，
+  // 不再对整段密文重算一遍（大会话 8MB，重算要多花 3~4 秒）。
+  rec.set('crc', Number(data.diff_crc) >>> 0)
   rec.set('size', diffBytes.length)
   if (data.title !== undefined) {
     rec.set('title', String(data.title))
@@ -334,21 +344,25 @@ onRecordBeforeUpdateRequest((e) => {
     for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
     return (c ^ 0xffffffff) >>> 0
   }
+  // 用 Uint8Array 而非普通数组：大会话密文有 8MB，goja 里逐字节 push 会退化成
+  // 装箱数字数组，解码 + 拼接 + CRC + 落盘合计要 15 秒以上。
   const decodeBase64 = (b64) => {
     const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
     const lookup = (ch) => B64.indexOf(ch)
     const s = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '')
-    const out = []
-    for (let i = 0; i < s.length; i += 4) {
-      const rem = s.length - i
+    const len = s.length
+    const out = new Uint8Array(Math.floor((len * 3) / 4))
+    let o = 0
+    for (let i = 0; i < len; i += 4) {
+      const rem = len - i
       const c0 = lookup(s[i])
       const c1 = rem > 1 ? lookup(s[i + 1]) : 0
       const c2 = rem > 2 ? lookup(s[i + 2]) : 0
       const c3 = rem > 3 ? lookup(s[i + 3]) : 0
       const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
-      out.push((n >> 16) & 255)
-      if (rem > 2) out.push((n >> 8) & 255)
-      if (rem > 3) out.push(n & 255)
+      if (o < out.length) out[o++] = (n >> 16) & 255
+      if (rem > 2 && o < out.length) out[o++] = (n >> 8) & 255
+      if (rem > 3 && o < out.length) out[o++] = n & 255
     }
     return out
   }
@@ -394,21 +408,25 @@ onRecordAfterUpdateRequest((e) => {
     for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
     return (c ^ 0xffffffff) >>> 0
   }
+  // 用 Uint8Array 而非普通数组：大会话密文有 8MB，goja 里逐字节 push 会退化成
+  // 装箱数字数组，解码 + 拼接 + CRC + 落盘合计要 15 秒以上。
   const decodeBase64 = (b64) => {
     const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
     const lookup = (ch) => B64.indexOf(ch)
     const s = String(b64 || '').replace(/[^A-Za-z0-9+/]/g, '')
-    const out = []
-    for (let i = 0; i < s.length; i += 4) {
-      const rem = s.length - i
+    const len = s.length
+    const out = new Uint8Array(Math.floor((len * 3) / 4))
+    let o = 0
+    for (let i = 0; i < len; i += 4) {
+      const rem = len - i
       const c0 = lookup(s[i])
       const c1 = rem > 1 ? lookup(s[i + 1]) : 0
       const c2 = rem > 2 ? lookup(s[i + 2]) : 0
       const c3 = rem > 3 ? lookup(s[i + 3]) : 0
       const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3
-      out.push((n >> 16) & 255)
-      if (rem > 2) out.push((n >> 8) & 255)
-      if (rem > 3) out.push(n & 255)
+      if (o < out.length) out[o++] = (n >> 16) & 255
+      if (rem > 2 && o < out.length) out[o++] = (n >> 8) & 255
+      if (rem > 3 && o < out.length) out[o++] = n & 255
     }
     return out
   }
@@ -433,11 +451,22 @@ onRecordAfterUpdateRequest((e) => {
     oldBytes = n >= size ? buf : buf.subarray(0, n)
   }
 
-  const prefix = Array.from(oldBytes.subarray(0, off))
-  const newBytes = prefix.concat(diffBytes)
+  // 同样用 Uint8Array 拼接：prefix 通常是整份旧密文（8MB 级）。
+  const prefixLen = Math.min(off, oldBytes.length)
+  const newBytes = new Uint8Array(prefixLen + diffBytes.length)
+  newBytes.set(oldBytes.subarray(0, prefixLen), 0)
+  newBytes.set(diffBytes, prefixLen)
 
-  if (crc32Bytes(newBytes) !== (Number(data.new_crc) >>> 0)) {
-    throw new BadRequestError('apply mismatch')
+  // 服务端全量 CRC 只在小文件上做：
+  //   - 大文件（>1MB）在 goja 里遍历 800 万字节要 3~4 秒，每条消息都等不起；
+  //   - 完整性其实已被 before hook 的两道校验覆盖：
+  //     base_crc 证明「服务端旧密文 == 客户端基线」，diff_crc 证明「增量片段未损坏」，
+  //     拼接结果必然等于客户端算出的新密文，new_crc 由客户端给出；
+  //   - 客户端下载后会再校验一次 crc32(下载内容) == 记录 crc，不一致就整段重下。
+  if (newBytes.length <= 1024 * 1024) {
+    if (crc32Bytes(newBytes) !== (Number(data.new_crc) >>> 0)) {
+      throw new BadRequestError('apply mismatch')
+    }
   }
 
   const filename = rec.id + '_cipher.bin'
@@ -447,6 +476,9 @@ onRecordAfterUpdateRequest((e) => {
   rec.set('cipher', filename)
   rec.set('crc', Number(data.new_crc) >>> 0)
   rec.set('size', newBytes.length)
+  // 本次拼接用到的偏移：对端据此把「本地基线[0,off) + 服务端[off,end)」拼回完整密文，
+  // 从而只下载尾部而不是整段。
+  rec.set('prevoff', prefixLen)
   if (data.title !== undefined) {
     rec.set('title', String(data.title))
   }

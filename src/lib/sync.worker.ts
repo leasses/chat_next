@@ -29,6 +29,7 @@ type Request =
   | { id: number; op: 'computeDiff'; cid: string; plain: string; baseCipher?: Uint8Array }
   | { id: number; op: 'encrypt'; cid: string; plain: string }
   | { id: number; op: 'decrypt'; cid: string; cipher: Uint8Array }
+  | { id: number; op: 'crc'; bytes: Uint8Array }
 
 let masterKey: CryptoKey | null = null
 const convKeys = new Map<string, CryptoKey>()
@@ -76,7 +77,12 @@ ctx.onmessage = async (event: MessageEvent<Request>) => {
         const key = await keyFor(req.cid)
         const plainBytes = await decryptBytes(key, req.cipher)
         const plain = new TextDecoder().decode(plainBytes)
-        ctx.postMessage({ id: req.id, ok: true, plain })
+        ctx.postMessage({ id: req.id, ok: true, plain, crc: crc32(req.cipher) })
+        return
+      }
+      case 'crc': {
+        // 校验下载到的密文与服务端记录 crc 是否一致（放在 Worker 里算，主线程不卡）
+        ctx.postMessage({ id: req.id, ok: true, crc: crc32(req.bytes) })
         return
       }
       case 'computeDiff': {
@@ -84,13 +90,37 @@ ctx.onmessage = async (event: MessageEvent<Request>) => {
         const newCipher = await encryptBytes(key, encode(req.plain))
         const newCrc = crc32(newCipher)
         const base = req.baseCipher && req.baseCipher.length > 0 ? req.baseCipher : null
-        const off = base ? diffOffset(base, newCipher) : 0
-        // off === -1 表示密文未变（例如只动了 UI 状态），沿用整段作为 diff 以满足 newCrc 校验
-        const start = off < 0 ? 0 : off
-        const diffCipher = newCipher.slice(start)
+        // 没有基线：首次上传整段密文（服务端 create 要求 off=0）
+        if (!base) {
+          ctx.postMessage(
+            { id: req.id, ok: true, off: 0, diffCipher: newCipher, newCipher, newCrc, diffCrc: newCrc },
+            [newCipher.buffer as ArrayBuffer]
+          )
+          return
+        }
+        const off = diffOffset(base, newCipher)
+        // 密文与基线完全一致：只动了纯本地字段，不必上传
+        if (off < 0) {
+          ctx.postMessage({ id: req.id, ok: true, unchanged: true })
+          return
+        }
+        // 增量上传：只发公共前缀之后的尾巴。
+        // 服务端先校验 base_crc 与服务端当前密文一致（否则 409），
+        // 再 concat(旧密文[0,off), diff)，结果恒等于新密文，
+        // 因此多设备各自推送也不会错位——错位只可能发生在客户端本地拼接，
+        // 而拉取一律整段下载，不做本地拼接。
+        if (off === 0) {
+          // 公共前缀为空：只能整段上传（diffCipher 与 newCipher 同一 buffer，只转移一次）
+          ctx.postMessage(
+            { id: req.id, ok: true, off: 0, diffCipher: newCipher, newCipher, newCrc, diffCrc: newCrc },
+            [newCipher.buffer as ArrayBuffer]
+          )
+          return
+        }
+        const diffCipher = newCipher.slice(off)
         const diffCrc = crc32(diffCipher)
         ctx.postMessage(
-          { id: req.id, ok: true, off: start, diffCipher, newCipher, newCrc, diffCrc },
+          { id: req.id, ok: true, off, diffCipher, newCipher, newCrc, diffCrc },
           [diffCipher.buffer as ArrayBuffer, newCipher.buffer as ArrayBuffer]
         )
         return

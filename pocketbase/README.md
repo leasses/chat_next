@@ -9,7 +9,9 @@ pocketbase/
   pocketbase(.exe)   后端二进制
   pb_data/           数据库（SQLite）与日志
   pb_public/         前端静态文件（npm run build 的 dist 产物）
-  setup.sh           初始化：建超管、建集合、加 salt 字段（幂等）
+  pb_hooks/          JS hook：邮箱验证码 + 同步引擎（密文拼接/改密清空）
+  pb_migrations/     集合与 schema 演进（serve 时自动应用）
+  init.sh            初始化：建超管 + 把 users 设为仅邮箱登录
   start.sh           启动（PB 同时托管前端与 API，单端口）
 ```
 
@@ -24,11 +26,11 @@ unzip pb.zip -d pocketbase && rm pb.zip
 npm ci && npm run build          # 产出 dist/
 mkdir -p pocketbase/pb_public && cp -r dist/* pocketbase/pb_public/
 
-# 3. 起服务（先起，setup.sh 需要连上）
+# 3. 起服务（集合与 schema 由 pb_migrations/ 在启动时自动建好）
 cd pocketbase && ./start.sh &    # 监听 0.0.0.0:8090
 
 # 4. 初始化（改默认超管密码！）
-./setup.sh http://127.0.0.1:8090 admin@your-domain.tld '<强密码>'
+./init.sh http://127.0.0.1:8090 admin@your-domain.tld '<强密码>'
 ```
 
 > 前端与 PB 同源时，「服务器地址」默认取当前站点 origin，无需手填。
@@ -74,10 +76,20 @@ server {
 | 集合 | 字段 | 规则 |
 | --- | --- | --- |
 | `users` | 内置 + `crypto_salt`(64 位 hex) | 仅本人可读写 |
-| `conversations` | `user`, `conversation_id`, `rev`, `cipher` | `user = @request.auth.id` |
+| `conversations` | `user`, `cid`, `cipher`(file), `crc`, `size`, `prevoff`, `title` | `user = @request.auth.id` |
 | `secrets` | `user`, `cipher` | `user = @request.auth.id` |
+| `verifications` | `email`, `code_hash`, `expires`, `used` | 仅内部（发验证码用） |
 
-`rev` 即客户端会话的 `updatedAt`（毫秒），用于增量拉取；PB 保留字 `updated` 不可作列名，故改名。
+同步协议（详见 [../README.md](../README.md)）：
+
+- 上行：客户端算公共前缀后只发增量，`off=0` 表示整段首发；服务端校验 `base_crc`
+  与记录 crc 一致，再 `concat(旧密文[0,off), diff)` 落盘，并把 `off` 写进 `prevoff`
+- 下行：对端用 `Range: bytes={prevoff}-` 只取尾部，与本地基线前缀拼回完整密文，
+  再用记录里的 `crc` 校验；对不上就整段重下
+- 密文文件只存服务端（`pb_data/storage/`），文件名固定 `<recordId>_cipher.bin`，
+  下载 URL 需带 `?v={crc}` 绕开浏览器缓存
+
+> 改密码会轮换用户 tokenKey，users hook 检测到即删除该用户全部 conversations。
 
 ## 忘记密码
 

@@ -9,6 +9,7 @@ import {
   onRemoteChange,
   pullOne,
   setCurrentCid,
+  syncState,
   wipeRemoteData,
 } from '../../lib/syncEngine.js'
 import { ApiError, streamMessage } from '../api/client.js'
@@ -200,6 +201,10 @@ const updateReply = (sessionId: string, reply: AssistantMessage) =>
 
 /** 会话已有用户消息但云端还没有基线时，激活一次 */
 const activatedSessions = new Set<string>()
+/** 云端被清空（改密/导入覆盖）后调用：允许重新激活，否则新消息永远推不上去 */
+export const resetActivatedSessions = (): void => {
+  activatedSessions.clear()
+}
 const ensureActivated = (session: Session) => {
   if (activatedSessions.has(session.id)) {
     return
@@ -471,6 +476,8 @@ export const replaceHistory = async (write: () => Promise<void>): Promise<number
     sessionAccess.clear()
     unsavedSessions.clear()
     pendingFiles.clear()
+    // 服务端密文已被清空，本地激活标记作废：导入的会话被打开后要能重新上传
+    activatedSessions.clear()
     clearAllDrafts()
     set({
       ready: true,
@@ -602,6 +609,8 @@ export const resetForLock = (): void => {
   sessionAccess.clear()
   unsavedSessions.clear()
   pendingFiles.clear()
+  // 云端状态可能已被清空（改密），重新解锁后必须允许重新激活会话
+  activatedSessions.clear()
   clearAllDrafts()
   set({
     sessionCache: {},
@@ -1404,7 +1413,29 @@ useChatStore.subscribe((state, previous) => {
     setCurrentCid(state.activeId)
   }
 })
-// 供 e2e 测试读取内存状态（不含密钥等敏感数据）
+// 供 e2e 测试读取内存状态（不含密钥等敏感数据）；sync 暴露实时连接等同步状态
 if (typeof window !== 'undefined') {
-  ;(window as unknown as Record<string, unknown>).__ds_debug = { get }
+  ;(window as unknown as Record<string, unknown>).__ds_debug = {
+    get,
+    sync: syncState,
+    select: selectSession,
+    // 调试用：内存 / IndexedDB / base 基线三者的消息数与 crc
+    bases: async () => {
+      const state = get()
+      const out: Record<string, unknown> = {}
+      for (const id of Object.keys(state.sessionCache)) {
+        const base = await db.loadBase(id)
+        const stored = await db.loadSession(id)
+        out[id] = {
+          mem: state.sessionCache[id].messages.length,
+          memUpdatedAt: state.sessionCache[id].updatedAt,
+          db: stored ? stored.messages.length : -1,
+          dbUpdatedAt: stored ? stored.updatedAt : -1,
+          baseCrc: base ? base.crc : null,
+          baseLen: base ? base.cipher.length : 0,
+        }
+      }
+      return out
+    },
+  }
 }

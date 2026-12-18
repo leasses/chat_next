@@ -21,6 +21,7 @@
  */
 import {
   computeDiff,
+  cipherCrc,
   decryptCipher,
   initWorker,
   resetWorker,
@@ -31,6 +32,7 @@ import {
   createConversation,
   deleteConversation,
   downloadCipher,
+  downloadCipherTail,
   findConversationByCid,
   isUnauthorized,
   listConversationSummaries,
@@ -242,7 +244,10 @@ async function pushOne(cid: string, isRetry = false): Promise<void> {
     const baseCrc = base?.crc ?? 0
     const recordId = base?.recordId ?? null
     const diff = await computeDiff(cid, plain, base?.cipher)
-
+    // 密文与服务端基线一致（只改了纯本地字段）：无需上传
+    if (diff.unchanged) {
+      return
+    }
     const payload = {
       cid,
       baseCrc,
@@ -311,6 +316,35 @@ export function pullOne(cid: string, force = false): Promise<void> {
   return next
 }
 
+/**
+ * 取回服务端完整密文：先试尾部增量，校验不过再整段下载。
+ *
+ * 服务端更新密文的方式是「旧密文[0,off) + 增量」，off 记录在记录的 prevoff 字段里。
+ * 本地基线与服务端同属一条记录时：
+ *   完整密文 = 本地基线[0,prevoff) + 服务端[prevoff,end)
+ * 所以只需要下载尾部。拼接结果必须与服务端 crc 对上，
+ * 对不上说明期间被别的设备改写过（本地基线已不是服务端上一版）→ 整段重下。
+ */
+async function fetchCipherWithBase(
+  meta: ConvSummary,
+  base: { recordId: string | null; cipher: Uint8Array; crc: number } | undefined
+): Promise<Uint8Array> {
+  const off = meta.prevoff ?? 0
+  if (base && base.recordId === meta.id && off > 0 && base.cipher.length >= off) {
+    const tail = await downloadCipherTail(meta, off)
+    if (tail && tail.length > 0) {
+      const merged = new Uint8Array(off + tail.length)
+      merged.set(base.cipher.subarray(0, off), 0)
+      merged.set(tail, off)
+      const { crc } = await cipherCrc(merged)
+      if (crc === (meta.crc >>> 0)) {
+        return merged
+      }
+    }
+  }
+  return downloadCipher(meta)
+}
+
 async function pullOneNow(cid: string, force = false): Promise<void> {
   // 本地正在 push 该会话：以本地为准，等 push 落库后再按需拉取，避免 base 被半途覆盖。
   // 例外：409 冲突时 pushOne 主动调用（force），必须以服务端为准。
@@ -328,23 +362,29 @@ async function pullOneNow(cid: string, force = false): Promise<void> {
     if (base && base.crc === meta.crc && base.recordId === meta.id) {
       return
     }
-    // 下载密文：base 存在且 base.cipher 比服务端短 → Range 尾部；否则全量
-    const downloaded = await downloadCipher(meta, base?.cipher.length ?? 0)
-    const newCipher =
-      base && base.cipher.length > 0
-        ? concatBytes(base.cipher, downloaded)
-        : downloaded
+    // 下载密文：优先取尾部增量。
+    // 服务端每次更新都是「旧密文[0,off) + 增量」，本地基线与服务端同属一条记录时，
+    // 服务端文件必然以本地基线为前缀，追加尾部字节即可还原。
+    // 拼接结果必须与服务端 crc 对上，对不上说明前缀已被别的设备改写 → 整段重下。
+    const newCipher = await fetchCipherWithBase(meta, base)
 
     let session: Session
     try {
-      const { plain } = await decryptCipher(cid, newCipher)
+      const { plain, crc } = await decryptCipher(cid, newCipher)
+      if (crc !== (meta.crc >>> 0)) {
+        // 下载内容与服务端记录不一致：密文被截断或中途被改写，丢弃基线下次整段重下
+        // eslint-disable-next-line no-console
+        console.warn('[sync] cipher crc mismatch, drop base', cid, crc, meta.crc)
+        await db.clearBase(cid)
+        return
+      }
       session = JSON.parse(plain) as Session
     } catch (error) {
-      // 解密失败通常是因为半途的 Range 拼接（base 与远端 size 不一致）造成，
-      // 属于可恢复：丢弃本次结果，下次 pull 会全量重来。
-      // 真正的密钥错误会在 unlock 探针阶段就被拦下，这里不退出登录。
+      // 整份密文仍解不开：多半是本地基线来自旧密钥（改密）或写入中途被打断。
+      // 丢掉基线，下次 pull 以服务端为准重新建立；不清会话明文，也不退出登录。
       // eslint-disable-next-line no-console
-      console.warn('[sync] decrypt failed, skip this pull', cid, error)
+      console.warn('[sync] decrypt failed, drop base', cid, error)
+      await db.clearBase(cid)
       return
     }
 
@@ -368,13 +408,6 @@ async function pullOneNow(cid: string, force = false): Promise<void> {
   } finally {
     setSessionSyncing(cid, false)
   }
-}
-
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length)
-  out.set(a, 0)
-  out.set(b, a.length)
-  return out
 }
 
 // ---------- 摘要合并 ----------
@@ -428,6 +461,8 @@ async function subscribeRealtime(): Promise<void> {
     stopPolling()
   } catch (error) {
     realtimeConnected = false
+    // eslint-disable-next-line no-console
+    // eslint-disable-next-line no-console
     notifyState()
     // eslint-disable-next-line no-console
     console.warn('[sync] realtime unavailable, fallback to polling', error)
@@ -448,6 +483,21 @@ function maybePull(cid: string, meta?: ConvSummary): void {
     const base = await db.loadBase(cid)
     if (meta && base && base.crc === meta.crc) {
       return
+    }
+    // 本地还没有这个会话（其它设备新建）：先落一条摘要占位，列表才能实时出现
+    if (meta) {
+      const existing = await db.loadSessionSummaries()
+      const local = existing.find((item) => item.id === cid)
+      if (!local) {
+        const updated = Date.parse(meta.updated) || Date.now()
+        await db.putRemoteSummary({ id: cid, title: meta.title || '', createdAt: updated, updatedAt: updated })
+        notify()
+      } else if (meta.title && meta.title !== local.title) {
+        // 新建会话时标题还是空的（等模型回复才定型），服务端补上标题后要同步过来，
+        // 否则对端列表里会一直是一条没有标题的会话。
+        await db.putRemoteSummary({ ...local, title: meta.title })
+        notify()
+      }
     }
     // 只对「当前打开的会话」或「已有基线」的会话主动拉正文；其它等用户打开
     if (cid === currentCid || base) {
@@ -504,11 +554,16 @@ function stopPolling(): void {
  *   3. 连 SSE；未连上 → 轮询
  */
 export async function start(uid: string, key: CryptoKey): Promise<{ ok: boolean; reason?: 'network' }> {
+  // stop() 会清掉 currentCid，重启前先保留用户当前打开的会话
+  const activeCid = currentCid
   stop()
+  currentCid = activeCid
   userId = uid
   masterKey = key
   try {
     await initWorker(key)
+    // eslint-disable-next-line no-console
+    // eslint-disable-next-line no-console
     unlocked = true
   } catch (error) {
     // eslint-disable-next-line no-console
@@ -522,6 +577,8 @@ export async function start(uid: string, key: CryptoKey): Promise<{ ok: boolean;
     await mergeSummaryIntoLocal(remote)
   } catch (error) {
     setSummarySyncing(false)
+    // eslint-disable-next-line no-console
+    // eslint-disable-next-line no-console
     if (isUnauthorized(error)) {
       logout()
     }
@@ -585,6 +642,8 @@ export function stop(): void {
 export function deleteRemoteSession(cid: string): void {
   void (async () => {
     const base = await db.loadBase(cid)
+        // eslint-disable-next-line no-console
+    // eslint-disable-next-line no-console
     if (base?.recordId) {
       try {
         await deleteConversation(base.recordId)
@@ -619,6 +678,8 @@ export async function wipeRemoteData(): Promise<void> {
   const pending = outbox
   outbox = new Map()
   try {
+    // eslint-disable-next-line no-console
+    // eslint-disable-next-line no-console
     await wipeServerData(current, { keepSecret: true })
     await db.clearAllBases()
     activated.clear()

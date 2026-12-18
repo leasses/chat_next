@@ -54,6 +54,8 @@ export type ConvRecord = {
   size: number
   title: string
   updated: string
+  /** 服务端上次更新密文时的拼接偏移；对端据此只下载尾部 */
+  prevoff: number
 }
 
 export type SecretRecord = {
@@ -135,12 +137,15 @@ export async function changePassword(
 
 // ---------- conversations：摘要 / 拉取 ----------
 
-export type ConvSummary = Pick<ConvRecord, 'id' | 'cid' | 'title' | 'updated' | 'crc' | 'size'>
+export type ConvSummary = Pick<
+  ConvRecord,
+  'id' | 'cid' | 'title' | 'updated' | 'crc' | 'size' | 'prevoff'
+>
 
 /** 启动时只拉摘要（不含密文文件内容） */
 export async function listConversationSummaries(): Promise<ConvSummary[]> {
   const items = (await pb.collection('conversations').getFullList({
-    fields: 'id,cid,title,updated,crc,size',
+    fields: 'id,cid,title,updated,crc,size,prevoff',
     sort: '-updated',
   })) as unknown as ConvSummary[]
   return items
@@ -150,7 +155,7 @@ export async function listConversationSummaries(): Promise<ConvSummary[]> {
 export async function findConversationByCid(cid: string): Promise<ConvSummary | null> {
   const list = (await pb.collection('conversations').getList(1, 1, {
     filter: pb.filter('cid = {:cid}', { cid }),
-    fields: 'id,cid,title,updated,crc,size',
+    fields: 'id,cid,title,updated,crc,size,prevoff',
   })) as unknown as { items: ConvSummary[] }
   return list.items[0] ?? null
 }
@@ -161,27 +166,63 @@ export function conversationFileUrl(recordId: string, filename: string): string 
 }
 
 /**
- * 下载密文。base 存在时用 Range 只取尾部增量，否则全量。
- * 返回本次新增的字节（调用方负责 concat 前缀）。
+ * 下载整份密文（无本地基线时用）。
  */
-export async function downloadCipher(
-  record: ConvSummary,
-  baseLength: number
-): Promise<Uint8Array> {
+export async function downloadCipher(record: ConvSummary): Promise<Uint8Array> {
+  const full = await cipherFileInfo(record)
+  if (!full.filename) {
+    return new Uint8Array(0)
+  }
+  // 同 downloadCipherTail：文件名不变 + 服务端 30 天 max-age，必须让 URL 随内容变化，
+  // 否则浏览器会直接用缓存里的旧密文。
+  const url = `${conversationFileUrl(record.id, full.filename)}?v=${record.crc >>> 0}`
+  return fetchCipher(url)
+}
+
+/** 密文文件信息（文件名 + 服务端字节数） */
+async function cipherFileInfo(record: ConvSummary): Promise<{ filename: string; size: number }> {
   const full = (await pb.collection('conversations').getOne(record.id, {
     fields: 'id,cipher,size',
   })) as unknown as { cipher: string; size: number }
-  const filename = full.cipher
-  if (!filename) {
+  return { filename: full.cipher, size: full.size ?? 0 }
+}
+
+/**
+ * 增量下载：只取服务端密文 [from, end) 这一段。
+ *
+ * 服务端每次更新都是「旧密文[0,off) + 增量」，
+ * 因此当本地基线与服务端是同一条记录时，服务端文件必然以本地基线为前缀，
+ * 追加尾部字节即可还原完整密文。调用方必须用记录里的 crc 校验拼接结果，
+ * 不一致就整段重下（多设备并发推送时前缀可能已被改写）。
+ */
+export async function downloadCipherTail(
+  record: ConvSummary,
+  from: number
+): Promise<Uint8Array | null> {
+  const full = await cipherFileInfo(record)
+  if (!full.filename) {
     return new Uint8Array(0)
   }
-  const url = conversationFileUrl(record.id, filename)
-  // base 落后才增量拉取；已对齐或更长为空
-  if (baseLength >= record.size) {
-    return new Uint8Array(0)
+  // 文件名固定不变，服务端又带 30 天 max-age，浏览器缓存会直接复用旧响应；
+  // 带上 crc 作查询参数，URL 随内容变化，缓存自然失效。
+  const url = `${conversationFileUrl(record.id, full.filename)}?v=${record.crc >>> 0}`
+  const headers: Record<string, string> = {}
+  if (pb.authStore.token) {
+    headers.Authorization = `Bearer ${pb.authStore.token}`
   }
-  const range = baseLength > 0 ? `bytes=${baseLength}-` : undefined
-  return fetchCipher(url, range)
+  headers.Range = `bytes=${from}-`
+  const response = await fetch(url, { headers })
+  if (response.status === 401) {
+    const err = new Error('unauthorized') as Error & { status?: number }
+    err.status = 401
+    throw err
+  }
+  // 服务端忽略了 Range（200 全量）时不能按尾部处理，交给调用方整段重下。
+  if (response.status !== 206) {
+    return null
+  }
+  const buffer = await response.arrayBuffer()
+  return new Uint8Array(buffer)
 }
 
 async function fetchCipher(url: string, range?: string): Promise<Uint8Array> {

@@ -182,6 +182,11 @@ export const clearAllBases = async (): Promise<void> => {
   await (await getDB()).clear('base')
 }
 
+/** 丢弃单个会话的密文基线（拉取自愈时使用） */
+export const clearBase = async (cid: string): Promise<void> => {
+  await (await getDB()).delete('base', cid)
+}
+
 /** 拉取落库：会话明文与远端密文基线一起写，保证两者一致 */
 export const savePulledWithBase = async (session: Session, base: SyncBase): Promise<void> => {
   const summary = storedSummary(session)

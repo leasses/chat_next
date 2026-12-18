@@ -123,8 +123,12 @@ export function crc32(bytes: Uint8Array): number {
 }
 
 /**
- * 比较新旧密文，返回第一处差异的 offset。
- * 完全相同时返回 -1。
+ * 比较新旧密文，返回增量起点 offset（一定落在 BLOCK 边界）。完全相同时返回 -1。
+ *
+ * 必须向下对齐到 BLOCK：密文按 32 字节块派生密钥流，而其它设备本地 base 的长度
+ * 未必等于本次差异点（例如多拉过一段）。若 off 落在块中间，服务端
+ * concat(old[0,off), diff) 就切在别人的块中间，对端拿到的前缀与新增段
+ * 密钥流错位，解密出乱码。向下对齐总是安全的：多发的字节重新加密后与旧密文完全相同。
  */
 export function diffOffset(previous: Uint8Array, next: Uint8Array): number {
   const limit = Math.min(previous.length, next.length)
@@ -147,7 +151,11 @@ export function diffOffset(previous: Uint8Array, next: Uint8Array): number {
   while (i < limit && previous[i] === next[i]) {
     i += 1
   }
-  return i === previous.length && previous.length === next.length ? -1 : i
+  if (i === previous.length && previous.length === next.length) {
+    return -1
+  }
+  // 向下对齐到块边界：多发的整块重新加密后与旧密文完全一致
+  return i - (i % BLOCK)
 }
 
 // ---------- 增量友好的序列化 ----------
@@ -166,6 +174,17 @@ export function serializeForSync(value: Record<string, unknown>): string {
   if (!Array.isArray(messages)) {
     return JSON.stringify(value)
   }
+  // latestReminder 是本轮请求的临时快照（含发起设备的时间与地区），
+  // 每轮都会被改写。它若参与同步，密文每轮全长变化，增量形同全量，
+  // 且对端会因 base 前缀与实际内容错位而解密失败，因此同步时剔除。
+  const normalized = messages.map((message) => {
+    if (!message || typeof message !== 'object') {
+      return message
+    }
+    const keep = { ...(message as Record<string, unknown>) }
+    delete keep.latestReminder
+    return keep
+  })
   const head = JSON.stringify(rest)
   const body = head.slice(0, -1)
   const separator = body.length > 1 ? ',' : ''
@@ -177,7 +196,7 @@ export function serializeForSync(value: Record<string, unknown>): string {
     tailParts.push('"updatedAt":' + updatedAt)
   }
   const tail = tailParts.length > 0 ? ',' + tailParts.join(',') : ''
-  return body + separator + '"messages":' + JSON.stringify(messages) + tail + '}'
+  return body + separator + '"messages":' + JSON.stringify(normalized) + tail + '}'
 }
 
 export const deserializeForSync = <T>(text: string): T => JSON.parse(text) as T

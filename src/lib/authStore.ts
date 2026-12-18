@@ -21,7 +21,7 @@ import {
 } from './pb.js'
 import * as sync from './syncEngine.js'
 import { loadSecretIntoMemory, pushSecret } from './secretSync.js'
-import { resetForLock } from '../services/chat/store.js'
+import { resetActivatedSessions, resetForLock } from '../services/chat/store.js'
 import * as db from '../services/chat/db.js'
 import { setApiKeyMemory, useSettings } from '../services/settings.js'
 import { translate } from '../i18n/index.js'
@@ -239,9 +239,14 @@ export const actions = {
       const key = await deriveKey(newPassword, authUser.crypto_salt ?? user.crypto_salt)
       writeStoredKey(await exportMasterKey(key))
       await sync.afterPasswordChange()
+      // 服务端已清空：本地“已激活”标记一并作废，否则旧对话的新消息推不上去
+      resetActivatedSessions()
       // 重跑 init（清掉旧同步状态后重启）
       sync.stop()
       await enterReady(authUser.id, key)
+      // 换密码即换主密钥：服务端那条旧密钥加密的 secret 其他设备再也解不开，
+      // 这里用新密钥把内存里的 Key 与通道配置重新加密上行，别的设备才能继续用。
+      await pushSecret(useSettings.getState().apiKey)
       setState({ busy: false })
     } catch (error) {
       setState({ busy: false, error: friendlyError(error) })

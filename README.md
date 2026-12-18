@@ -97,16 +97,29 @@ AES-256 密钥 = PBKDF2-SHA256(密码, per-user salt, 100000 次)
 id / createdAt / rootMessageId  →  messages  →  title / updatedAt
 ```
 
+密文按 32 字节块派生密钥流，**同一会话同一 offset 的密文恒等**，所以「尾部追加一条消息」
+只会让明文末尾附近分叉，前面的密文完全不变。客户端实算公共前缀（向下对齐到块边界）
+得到 `off`，只上传 `off` 之后的增量：
+
 - 首次上传：`POST`，`off=0`，diff 即整段密文
 - 后续更新：`PATCH`，携带 `base_crc` + `off` + diff；服务端校验 `base_crc` 对齐基线、
-  读取旧密文文件、`concat(prefix, diff)` 后核对 `new_crc` 才落库
+  读取旧密文文件、`concat(prefix, diff)` 后落库，并把本次的 `off` 写进记录的 `prevoff`
 - `200` 更新本地基线；`409` 以服务端为准（pullOne）；`400` 重试一次；`401` 登出
+
+> `base_crc` 必须等于服务端当前 crc，所以服务端旧密文与客户端基线逐字节相同，
+> `concat` 的结果恒等于客户端算出的新密文——多设备各自推送也不会错位。
 
 ### 拉取（pullOne）
 
-启动只拉摘要（`fields=id,cid,title,updated,crc,size`）。打开会话时才拉正文：
-本地基线落后于服务端 `size` 时用 `Range: bytes={baseLen}-` 只取尾部，拼接前缀后整段解密；
-解密失败按可恢复处理，下次全量重来。
+启动只拉摘要（`fields=id,cid,title,updated,crc,size,prevoff`）。打开会话时才拉正文：
+
+- 本地基线与服务端是同一条记录时，用 `Range: bytes={prevoff}-` 只取尾部，
+  与本地基线的前缀拼回完整密文；拼完用服务端 `crc` 校验，对不上就整段重下
+- 没有基线（首次同步）时整段下载
+- 文件名固定不变而服务端带 30 天 `max-age`，下载 URL 带上 `?v={crc}` 让缓存失效
+- 解密失败按可恢复处理：丢掉基线，下次以服务端为准重来，不退出登录
+
+> 8MB 大会话里发一条消息：上行约 0.7KB、下行约 0.7KB（不是 16MB）。
 
 ### 认证与改密
 
@@ -168,6 +181,10 @@ src/
 │   └── provider.ts      通道配置
 ├── components/          UI（沿用原版结构）
 └── i18n/                中英文
+e2e/
+├── full.mjs             完整回归（双端实时同步 / 改密 / 导入大会话 / 流量断言）
+├── smoke.mjs multi.mjs pwd.mjs
+└── README.md            用例说明与参数
 pocketbase/
 ├── pb_hooks/main.pb.js  邮箱验证码 + 网关转发 + 同步引擎 hook（CRC 校验/拼接/改密清空）
 ├── pb_migrations/       schema 演进（serve 时自动应用）
@@ -183,16 +200,27 @@ pocketbase/
 ## 测试
 
 ```bash
+npm run test:full     # 完整回归：双端实时同步 + 多轮 + 改密 + 导入大会话（约 4~6 分钟）
+npm run test:sync     # 同上但跳过导入段（约 2 分钟）
 npm run test:smoke   # 首发 POST 全量 + 第二条消息 PATCH 增量拼接 + 服务端无明文
 npm run test:multi   # 双端：B 拉摘要、打开会话看到 A 的消息
 npm run test:pwd     # 改密：服务端清空、旧 token 失效、本机明文保留
 ```
+
+`test:full` 用两个独立 Playwright context（= 两个浏览器 profile）登录同一账号，
+覆盖新会话同步、多轮交替对话、改密后双端行为、以及导入 261 个会话后激活 7.7MB
+大会话的实时同步；并断言大会话里发一条消息的上下行流量都是 KB 级（增量生效）。
+细节见 [e2e/README.md](e2e/README.md)。
 
 需要本地 PocketBase（8090）与已构建的前端（`npm run build && npm run deploy:copy`）。
 超管密码默认 `admin123456`（可用 `PB_ADMIN_PASSWORD` 覆盖），仅限本地开发。
 
 ## 版本
 
+- **v6** — 同步回到真正的增量：客户端实算公共前缀、只上传尾部增量，
+  服务端记录 `prevoff` 让对端只下载尾部（8MB 大会话发一条消息：上下行各约 0.7KB）；
+  服务端 hook 改用 Uint8Array 处理字节并跳过大会话的全量 CRC（单次更新 16s → 0.07s）；
+  改密后用新密钥重推 API Key 密文（其它设备才能继续用）；补齐对端标题同步
 - **v5.0.0** — 同步引擎完全重构：密文改为服务端 file 字段，服务端 hook 按 offset
   拼接增量并做 CRC 校验（409 以服务端为准）；删除独立 diffs 集合；
   加解密与 diff 移入 Web Worker；密钥暂存 sessionStorage（刷新免解锁）；
