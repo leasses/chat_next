@@ -9,6 +9,7 @@ const suites = [
   ['chat', '聊天功能'],
   ['settings', '设置面板'],
   ['forgot', '忘记密码/清空重建'],
+  ['pwd', '改密跨端'],
   ['sync', '多端同步'],
   ['edge', '边缘与极限'],
   ['monkey', 'Monkey 随机操作'],
