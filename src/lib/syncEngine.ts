@@ -267,11 +267,14 @@ async function pushOne(cid: string, isRetry = false): Promise<void> {
         record = await createConversation(current, payload)
       }
     } catch (error) {
-      if (isUnauthorized(error)) {
+      const status = (error as { status?: number }).status
+      if (status === 404 || isUnauthorized(error)) {
+        // 401：token 失效；404：记录不存在——通常意味着该账号在别处改密/清空
+        //（tokenKey 轮换后记录被删）。旧 token 已失效，继续用只是静默失败，
+        // 与 401 同等处理：登出并清空本地。
         logout()
         return
       }
-      const status = (error as { status?: number }).status
       if (status === 409) {
         // 冲突：以服务端为准
         await pullOne(cid, true)
@@ -410,6 +413,35 @@ async function pullOneNow(cid: string, force = false): Promise<void> {
   }
 }
 
+/**
+ * 打开已有本地会话时与服务端对账：密文存在但 crc/size 与服务端不一致
+ * （例如长期离线期间别的设备改过、或改密清空后重推），就增量拉取覆盖本地。
+ * 已一致的会话零成本返回，避免每次打开都触发网络请求。
+ */
+export async function checkRemoteUpdate(cid: string): Promise<void> {
+  if (!userId || !unlocked) {
+    return
+  }
+  try {
+    const meta = await findConversationByCid(cid)
+    if (!meta) {
+      return
+    }
+    const base = await db.loadBase(cid)
+    if (base && base.recordId === meta.id && base.crc === (meta.crc >>> 0)) {
+      return
+    }
+    await pullOne(cid)
+  } catch (error) {
+    if (isUnauthorized(error)) {
+      logout()
+      return
+    }
+    // eslint-disable-next-line no-console
+    console.warn('[sync] remote update check failed', cid, error)
+  }
+}
+
 // ---------- 摘要合并 ----------
 
 /** 把远端摘要并入本地：远端有而本地没有的会话写一条摘要占位，标题同步到已有会话 */
@@ -430,6 +462,11 @@ const mergeSummaryIntoLocal = async (remote: ConvSummary[]): Promise<void> => {
     }
     if (item.title && item.title !== local.title) {
       await db.putRemoteSummary({ ...local, title: item.title })
+    }
+    // 已有本地会话但密文与服务端不一致（离线期间被改密清空/重推等）：后台对账
+    const base = await db.loadBase(item.cid)
+    if (base && (base.recordId !== item.id || base.crc !== (item.crc >>> 0))) {
+      void pullOne(item.cid).catch(() => {})
     }
   }
   notify()
@@ -575,6 +612,16 @@ export async function start(uid: string, key: CryptoKey): Promise<{ ok: boolean;
     setSummarySyncing(true)
     const remote = await listConversationSummaries()
     await mergeSummaryIntoLocal(remote)
+    // 异地改密/清空检测：服务端会话已全部被删（改密 hook 清空），但本机还持有
+    // 已同步的密文基线 → 说明数据在别处被重置。登出并清空本地，保证登录后从服务器重新拉取。
+    // （tokenKey 轮换在本部署的改密路径下不必然生效，不能只依赖 401 检测。）
+    const localBases = await db.loadAllBases()
+    if (remote.length === 0 && localBases.length > 0) {
+      // eslint-disable-next-line no-console
+      console.warn('[sync] remote-cleared detection: server empty but local bases exist → logout')
+      logout()
+      return { ok: false, reason: 'network' }
+    }
   } catch (error) {
     setSummarySyncing(false)
     // eslint-disable-next-line no-console

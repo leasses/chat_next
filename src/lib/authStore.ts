@@ -238,6 +238,14 @@ export const actions = {
       const authUser = await signIn(user.email, newPassword)
       const key = await deriveKey(newPassword, authUser.crypto_salt ?? user.crypto_salt)
       writeStoredKey(await exportMasterKey(key))
+      // 改密即换主密钥：本机聊天数据一并清空，登录后从服务器重新拉取
+      // （服务端已被 hook 清空，与其它设备一致地进入空状态，避免旧密钥残留的陈旧视图）
+      try {
+        await db.wipeLocal()
+      } catch (error) {
+        // eslint-disable-next-line no-console
+        console.error('[auth] wipe local after password change failed', error)
+      }
       await sync.afterPasswordChange()
       // 服务端已清空：本地“已激活”标记一并作废，否则旧对话的新消息推不上去
       resetActivatedSessions()

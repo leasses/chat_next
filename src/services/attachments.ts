@@ -4,6 +4,7 @@ import { uploadFile } from './api/client.js'
 import { classifyApiError, getUploadErrorInfo, isRetryableApiError } from './api/errors.js'
 import type { FilePurpose } from './api/types.js'
 import { ACCEPT_FILE_EXTS } from './uploadExts.js'
+import { useProvider } from './provider.js'
 
 /** 允许上传的扩展名，按扩展名白名单过滤，清单见 uploadExts.ts */
 export const ACCEPTED_EXTS = ACCEPT_FILE_EXTS
@@ -176,6 +177,12 @@ export const uploadAttachment = (
     return current.promise
   }
   const controller = new AbortController()
+  // 第三方网关通道：Files API 不可用（网关多数不提供）→ 图片以内联 base64 随请求发送，
+  // 附件标记为「已就绪」（占位 serverId），发送时由 loadInlineAttachments 读取本地原件。
+  if (useProvider.getState().mode === 'custom') {
+    setTask(id, { status: 'done', serverId: '__inline__' })
+    return Promise.resolve('__inline__')
+  }
   setTask(id, { status: 'uploading' })
   const promise = enqueueUpload(apiKey, blob, name, isImage, controller.signal)
     .then((serverId) => {

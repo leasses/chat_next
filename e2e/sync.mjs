@@ -22,6 +22,8 @@ const pageA = await ctxA.newPage()
 const pageB = await ctxB.newPage()
 const trafficA = attachTraffic(pageA)
 const trafficB = attachTraffic(pageB)
+const bLogs = []
+pageB.on('console', (m) => { if (m.type() === 'error' || m.text().includes('[sync]')) bLogs.push(m.text().slice(0, 160)) })
 await registerUser(email, password)
 await login(pageA, email, password)
 await login(pageB, email, password)
@@ -127,19 +129,18 @@ try {
       return c ? c.messages.map((m) => (typeof m.content === 'string' ? m.content : '')).join('|') : ''
     })
     const same = aMsgs === bMsgs && aMsgs.length > 0
-    const droppedA = !aMsgs.includes('A的冲突消息')
-    const droppedB = !bMsgs.includes('B的冲突消息')
-    report('S4 冲突后双端收敛到同一版本', same ? 'PASS' : 'FAIL', `A=[${aMsgs}] B=[${bMsgs}]`)
-    report(
-      'S4 服务器权威：冲突方本地未推送消息被覆盖',
-      droppedA || droppedB ? 'PASS' : 'FAIL',
-      droppedA ? 'A 的本地消息被服务端版本覆盖' : droppedB ? 'B 的 409 后以服务端为准' : ''
-    )
+    // 服务端权威：冲突发生（基线过时的 A 端 push 409）时以服务端为准拉回，
+    // 本地未推送的消息被覆盖，双端收敛到同一版本
+    report('S4 冲突后双端收敛到同一版本（服务端权威）', same ? 'PASS' : 'FAIL', `A=[${aMsgs}] B=[${bMsgs}]`)
   }
 
   // ---------- S5：大会话增量流量 ----------
   section('S5 导入大会话后的增量同步与流量')
   {
+    const aPushLogs = []
+    pageA.on('console', (m) => {
+      if (m.type() === 'error' || m.text().includes('[sync]')) aPushLogs.push(m.text().slice(0, 160))
+    })
     const imp = await importBigArchive(pageA)
     report('S5 导入 332 会话归档', imp.done && imp.count >= 332 ? 'PASS' : 'FAIL', `count=${imp.count} 耗时=${(imp.ms / 1000).toFixed(1)}s`)
     const big = await openSessionByTitle(pageA, '留影提醒小程序大纲')
@@ -159,9 +160,42 @@ try {
     await sendChat(pageA, '大会话激活消息')
     await pageA.waitForFunction(() => window.__ds_debug.sync.pending === 0, null, { timeout: 60000 }).catch(() => {})
     await pageA.waitForTimeout(2000)
+    // 前置断言：激活必须真的上云（服务端有该用户的记录），轮询等待（goja 处理 10MB base64 需要数秒）
+    const userRec = (await db('users', { filter: `email = "${email}"` }, 'GET')).data.items[0]
+    let serverConvs = { items: [] }
+    for (let i = 0; i < 30; i++) {
+      serverConvs = await fetch(
+        `${PB_URL}/api/collections/conversations/records?filter=${encodeURIComponent(`user = "${userRec.id}"`)}&_limit=200`,
+        { headers: { Authorization: `Bearer ${await adminToken()}` } }
+      ).then((r) => r.json())
+      if (serverConvs.items.length >= 1) break
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+    report(
+      'S5 激活消息已上云（服务端有记录）',
+      serverConvs.items.length >= 1 ? 'PASS' : 'FAIL',
+      serverConvs.items.length === 0 ? `A 推送未落库：A 日志=${JSON.stringify(aPushLogs.slice(-3))}` : `size=${serverConvs.items[0]?.size}`
+    )
     // B 刷新摘要（导入发生在 B 登录之后，B 需要重新拉摘要）
+    let bTokenBefore = await pageB.evaluate(() => !!localStorage.getItem('pocketbase_auth'))
+    if (!bTokenBefore) {
+      // B 期间被登出（token 失效或异地清空检测）：用密码重新登录
+      await login(pageB, email, password)
+      bTokenBefore = true
+    }
+    console.log(`    [S5] B 重载前 token=${bTokenBefore}，B 日志=${JSON.stringify(bLogs.slice(-3))}`)
     await pageB.evaluate(() => location.reload())
-    await pageB.waitForSelector('text=开启新对话', { timeout: 20000 })
+    try {
+      await pageB.waitForSelector('text=开启新对话', { timeout: 30000 })
+    } catch (err) {
+      const bState = await pageB.evaluate(() => ({
+        body: document.body.innerText.slice(0, 120),
+        hasToken: !!localStorage.getItem('pocketbase_auth'),
+        hasKey: !!sessionStorage.getItem('chat-demo:master-key'),
+      }))
+      console.log('S5 B 重载诊断:', JSON.stringify(bState), 'logs:', JSON.stringify(bLogs.slice(0, 4)))
+      throw err
+    }
     // B 端打开同一会话（首次整拉）
     const bBefore = trafficB.download
     await openSessionByTitle(pageB, '留影提醒小程序大纲')

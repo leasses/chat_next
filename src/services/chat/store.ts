@@ -1,10 +1,12 @@
 import { create } from 'zustand'
 import { createId } from '../../utils/id.js'
 import { error as logError, info } from '../../lib/logger.js'
+import { showToast } from '../../components/base/toastState.js'
 import { endpointFor, isCustomReady, useProvider } from '../provider.js'
 import { forwardToGateway } from '../../lib/gateway.js'
 import {
   activateSession,
+  checkRemoteUpdate,
   flushNow,
   onRemoteChange,
   pullOne,
@@ -16,6 +18,7 @@ import { ApiError, streamMessage } from '../api/client.js'
 import type {
   ChatModel,
   CreateMessageRequest,
+  FileBlockParam,
   MessageParam,
   MessageStreamEvent,
 } from '../api/types.js'
@@ -406,6 +409,8 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
         persist(id)
       }
       trimSessionCache()
+      // 打开已有本地会话：与服务器对账一次（长期离线/他人改密清空后拉回最新）
+      void checkRemoteUpdate(id)
     } catch (error) {
       if (epoch === historyEpoch && sessionLoads.get(id) === load) {
         set((state) => ({ sessionLoadErrors: { ...state.sessionLoadErrors, [id]: true } }))
@@ -418,6 +423,51 @@ const ensureSessionLoaded = (id: string): Promise<void> => {
     }
   })()
   return load.promise
+}
+
+/**
+ * 第三方网关通道：把会话涉及的全部图片附件读成内联 base64（网关多数不提供 Files API）。
+ * 读取失败（图片原件缺失）的附件跳过，不阻塞发送。
+ */
+const loadInlineAttachments = async (
+  prepared: { history: Message[]; question: UserMessage }
+): Promise<Map<string, { mediaType: string; data: string }>> => {
+  const ids = new Set<string>()
+  const collect = (files: FileAttachment[]) => {
+    for (const file of files) {
+      if (file.isImage) {
+        ids.add(file.id)
+      }
+    }
+  }
+  collect(prepared.question.files)
+  for (const [user] of getContextRounds(prepared.history)) {
+    collect(user.files)
+  }
+  const result = new Map<string, { mediaType: string; data: string }>()
+  await Promise.all(
+    [...ids].map(async (id) => {
+      try {
+        const blob = await db.loadFile(id)
+        if (!blob) {
+          return
+        }
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader()
+          reader.onload = () => resolve(reader.result as string)
+          reader.onerror = () => reject(reader.error)
+          reader.readAsDataURL(blob)
+        })
+        const match = /^data:([^;]+);base64,(.*)$/.exec(dataUrl)
+        if (match) {
+          result.set(id, { mediaType: match[1], data: match[2] })
+        }
+      } catch {
+        // 原件缺失等异常：该附件不进请求
+      }
+    })
+  )
+  return result
 }
 
 /** 等所有回复的收尾（落盘）完成 */
@@ -905,28 +955,48 @@ type GatewayOptions = {
   thinking: boolean
 }
 
-/** 内部消息压平成纯文本，供 OpenAI 协议使用 */
+/** 内部消息压平成 OpenAI 协议：文本合并进 content；内联 base64 图片保留为 image_url 块 */
 const toPlainMessages = (system: string, messages: MessageParam[]) => {
-  const result: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
-    { role: 'system', content: system },
-  ]
+  const result: {
+    role: 'system' | 'user' | 'assistant'
+    content: string | ({ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } })[]
+  }[] = [{ role: 'system', content: system }]
   let reminder: string | null = null
   for (const message of messages) {
     if (message.role === 'latest_reminder') {
       reminder = message.content
       continue
     }
-    const text =
-      typeof message.content === 'string'
-        ? message.content
-        : message.content
-            .map((block: { type: string; text?: string }) => (block.type === 'text' ? (block.text ?? '') : ''))
-            .filter(Boolean)
-            .join('\n')
+    if (typeof message.content === 'string') {
+      const merged = reminder && message.role === 'user' ? `${message.content}\n\n${reminder}` : message.content
+      reminder = null
+      if (merged.trim()) {
+        result.push({ role: message.role === 'assistant' ? 'assistant' : 'user', content: merged })
+      }
+      continue
+    }
+    // 图片块（内联 base64）保留为 OpenAI image_url；其余块压平为文本
+    const imageUrls = message.content
+      .filter((block) => block.type === 'image')
+      .map((block) => {
+        const file = block as FileBlockParam
+        const url =
+          file.source.type === 'base64'
+            ? `data:${file.source.media_type};base64,${file.source.data}`
+            : ''
+        return { type: 'image_url' as const, image_url: { url } }
+      })
+    const text = message.content
+      .map((block: { type: string; text?: string }) => (block.type === 'text' ? (block.text ?? '') : ''))
+      .filter(Boolean)
+      .join('\n')
     const merged = reminder && message.role === 'user' ? `${text}\n\n${reminder}` : text
     reminder = null
-    if (merged.trim()) {
-      result.push({ role: message.role === 'assistant' ? 'assistant' : 'user', content: merged })
+    if (imageUrls.length > 0 || merged.trim()) {
+      result.push({
+        role: message.role === 'assistant' ? 'assistant' : 'user',
+        content: imageUrls.length > 0 ? [...imageUrls, ...(merged ? [{ type: 'text' as const, text: merged }] : [])] : merged,
+      })
     }
   }
   return result
@@ -1111,32 +1181,41 @@ const refreshRequest = (sessionId: string, request: Request): Request => {
  */
 const prepareFiles = async (sessionId: string, request: Request, signal: AbortSignal) => {
   const epoch = historyEpoch
+  const custom = useProvider.getState().mode === 'custom'
   // 服务端判定 file_id 失效时会清掉会话里的 serverId，先用最新消息替换请求快照，
   // 否则快照里仍是旧 id，补传会直接复用它。
   request = refreshRequest(sessionId, request)
   const apiKey = useSettings.getState().apiKey ?? ''
   const serverIds = new Map<string, string>()
-  // 停止生成立即生效；上传本身不取消（输入框与其他消息可能共用同一任务），完成后照常写回 serverId
   const aborted = new Promise<never>((_, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true })
   })
-  const uploads = Promise.allSettled(
-    request.question.files.map(async (file) => {
-      const serverId = await ensureServerId(apiKey, file)
-      if (serverId) {
-        serverIds.set(file.id, serverId)
+  // 第三方网关通道：Files API 由网关提供或根本没有 → 图片改走内联 base64（见 loadInlineAttachments），
+  // 不上传、不阻塞发送；文档类附件无法内联，从请求中剔除并提示。
+  if (!custom) {
+    const uploads = Promise.allSettled(
+      request.question.files.map(async (file) => {
+        const serverId = await ensureServerId(apiKey, file)
+        if (serverId) {
+          serverIds.set(file.id, serverId)
+        }
+      })
+    )
+    void uploads.then(() => {
+      if (epoch === historyEpoch) {
+        saveServerIds(sessionId, serverIds)
       }
     })
-  )
-  void uploads.then(() => {
-    if (epoch === historyEpoch) {
-      saveServerIds(sessionId, serverIds)
+    const results = await Promise.race([uploads, aborted])
+    const failed = results.find((result) => result.status === 'rejected')
+    if (failed) {
+      throw failed.reason
     }
-  })
-  const results = await Promise.race([uploads, aborted])
-  const failed = results.find((result) => result.status === 'rejected')
-  if (failed) {
-    throw failed.reason
+  } else {
+    const docs = request.question.files.find((file) => !file.isImage && file.serverId === null)
+    if (docs) {
+      showToast({ key: 'uploadCustomChannelDocsSkipped' })
+    }
   }
 
   const pending = new Map<string, FileAttachment>()
@@ -1148,16 +1227,18 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
       }
     }
   }
-  for (const file of pending.values()) {
-    signal.throwIfAborted()
-    try {
-      const serverId = await Promise.race([ensureServerId(apiKey, file), aborted])
-      if (serverId) {
-        serverIds.set(file.id, serverId)
-        saveServerIds(sessionId, new Map([[file.id, serverId]]))
-      }
-    } catch {
+  if (!custom) {
+    for (const file of pending.values()) {
       signal.throwIfAborted()
+      try {
+        const serverId = await Promise.race([ensureServerId(apiKey, file), aborted])
+        if (serverId) {
+          serverIds.set(file.id, serverId)
+          saveServerIds(sessionId, new Map([[file.id, serverId]]))
+        }
+      } catch {
+        signal.throwIfAborted()
+      }
     }
   }
 
@@ -1286,15 +1367,19 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
         reply = { ...reply, latestReminder }
         updateReply(sessionId, reply)
         persist(sessionId)
+        const apiKey = useSettings.getState().apiKey ?? ''
+        const provider = useProvider.getState()
+        // 第三方网关通道：图片附件以内联 base64 随请求发送（不依赖网关的 Files API）
+        const inlineById =
+          provider.mode === 'custom' ? await loadInlineAttachments(prepared) : undefined
         const messages = toRequestMessages(
           prepared.history,
           prepared.question,
           prepared.prefix,
           initial.thinking ?? false,
-          latestReminder
+          latestReminder,
+          inlineById
         )
-        const apiKey = useSettings.getState().apiKey ?? ''
-        const provider = useProvider.getState()
         const wantTitle = titleRequests.has(controller)
         const events =
           provider.mode === 'custom'

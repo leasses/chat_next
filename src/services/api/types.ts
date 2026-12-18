@@ -131,7 +131,10 @@ export type TextBlockParam = { type: 'text'; text: string }
  */
 export type FileBlockParam = {
   type: 'image' | 'document'
-  source: { type: 'file'; file_id: string }
+  source:
+    | { type: 'file'; file_id: string }
+    /** 第三方网关通道：图片以内联 base64 发送（网关多数不提供 Files API） */
+    | { type: 'base64'; media_type: string; data: string }
 }
 
 /** 接口接受的调用块；历史只回传 kind 为 read_link 的调用 */

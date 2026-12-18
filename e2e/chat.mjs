@@ -119,7 +119,7 @@ try {
         before,
         { timeout: 20000 }
       )
-      .then((o) => o)
+      .then((h) => h.jsonValue())
       .catch(() => null)
     page.off('console', onConsole)
     const sentOk = outcome && outcome.files >= 1 && outcome.msgs > before + 1
