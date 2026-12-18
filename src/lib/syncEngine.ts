@@ -612,15 +612,25 @@ export async function start(uid: string, key: CryptoKey): Promise<{ ok: boolean;
     setSummarySyncing(true)
     const remote = await listConversationSummaries()
     await mergeSummaryIntoLocal(remote)
-    // 异地改密/清空检测：服务端会话已全部被删（改密 hook 清空），但本机还持有
-    // 已同步的密文基线 → 说明数据在别处被重置。登出并清空本地，保证登录后从服务器重新拉取。
+    // 异地改密/清空检测：本机持有已同步密文基线的会话，在服务端摘要里已不存在
+    // （改密 hook 删掉该用户全部 conversations；A 改密后又同步的新记录是新 cid，
+    //  不影响本机旧会话的缺失判断——按 cid 逐个比对，服务端有几条别处上传的记录都能检出）。
+    // 本地摘要还在说明不是本机删除的。
     // （tokenKey 轮换在本部署的改密路径下不必然生效，不能只依赖 401 检测。）
     const localBases = await db.loadAllBases()
-    if (remote.length === 0 && localBases.length > 0) {
-      // eslint-disable-next-line no-console
-      console.warn('[sync] remote-cleared detection: server empty but local bases exist → logout')
-      logout()
-      return { ok: false, reason: 'network' }
+    if (localBases.length > 0) {
+      const serverCids = new Set(remote.map((item) => item.cid))
+      const localSummaries = await db.loadSessionSummaries()
+      const localSummaryIds = new Set(localSummaries.map((s) => s.id))
+      const wiped = localBases.some(
+        (base) => localSummaryIds.has(base.cid) && !serverCids.has(base.cid)
+      )
+      if (wiped) {
+        // eslint-disable-next-line no-console
+        console.warn('[sync] remote-wipe detection: local synced conversations missing on server → logout')
+        logout()
+        return { ok: false, reason: 'network' }
+      }
     }
   } catch (error) {
     setSummarySyncing(false)

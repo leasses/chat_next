@@ -262,6 +262,136 @@ try {
     report('P6 离线端本地聊天数据已清空', cState.sessions === 0 ? 'PASS' : 'FAIL', `sessions=${cState.sessions}`)
     await ctxC.close()
   }
+  // ---------- P7：B 与 A 同时打开，B 先断网，A 改密并同步一条，联网后 B 应退出 ----------
+  section('P7 双开+断网：A 改密同步后 B 联网退出')
+  {
+    // 场景前提：B 与 A 都在线（同一标签页会话，B 的 realtime 已连接）
+    await sendChat(pageA, 'P7-共同会话消息')
+    await pageB.waitForTimeout(1500)
+    // B 断网
+    await pageB.route(`${PB_URL}/api/**`, (route) => route.abort())
+    // A 改密并同步一条新数据（当前密码是 P6 改后的 AnotherPass123）
+    await openSettingsData(pageA)
+    await pageA.getByRole('button', { name: '修改密码' }).click()
+    await pageA.getByPlaceholder('当前密码').fill('AnotherPass123')
+    await pageA.getByPlaceholder('新密码（至少 8 位）').fill('FinalPass123')
+    await pageA.getByPlaceholder('确认密码').fill('FinalPass123')
+    await pageA.getByRole('button', { name: '确定' }).last().click()
+    await pageA.waitForTimeout(4000)
+    // A 发一条消息（服务端出现新记录——验证「服务端有别处记录」时检测仍生效）
+    await sendChat(pageA, 'P7-A改密后同步的消息')
+    await pageA.waitForFunction(() => window.__ds_debug.sync.pending === 0, null, { timeout: 30000 }).catch(() => {})
+    const convs = await fetch(
+      `${PB_URL}/api/collections/conversations/records?filter=${encodeURIComponent(`user = "${(await db('users', { filter: `email = "${email}"` }, 'GET')).data.items[0].id}"`)}&_limit=200`,
+      { headers: { Authorization: `Bearer ${await adminToken()}` } }
+    ).then((r) => r.json())
+    console.log(`    [P7] 服务端记录数=${convs.items.length}（应 ≥1：别处上传的新记录）`)
+    // B 联网（restore 路径：sessionStorage 密钥还在 → 自动启动同步）
+    await pageB.unroute(`${PB_URL}/api/**`)
+    await pageB.waitForTimeout(800)
+    await pageB.evaluate(() => location.reload())
+    const bLoggedOut = await pageB
+      .waitForFunction(() => !localStorage.getItem('pocketbase_auth'), null, { timeout: 25000 })
+      .then(() => true)
+      .catch(() => false)
+    report('P7 B 联网后检测到异地改密并退出', bLoggedOut ? 'PASS' : 'FAIL', '')
+    await pageB.waitForTimeout(2500)
+    const bState = await pageB.evaluate(async () => {
+      const req = indexedDB.open('chat-demo', 12)
+      const dbi = await new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error) })
+      const count = await new Promise((res) => {
+        const tx = dbi.transaction('sessions', 'readonly')
+        const r = tx.objectStore('sessions').count()
+        r.onsuccess = () => res(r.result)
+        r.onerror = () => res(-1)
+      })
+      return { sessions: count }
+    }).catch(() => ({ sessions: -1 }))
+    report('P7 B 本地聊天数据已清空', bState.sessions === 0 ? 'PASS' : 'FAIL', `sessions=${bState.sessions}`)
+  }
+
+  // ---------- P8：B 关闭，A 改密同步后 B 重开：旧密码登不进、新密码登录不残留旧数据 ----------
+  section('P8 B 关闭后重开：密码与本地数据表现')
+  {
+    // 清理可能残留的弹窗
+    await pageA.keyboard.press('Escape')
+    await pageA.waitForTimeout(400)
+    // B 重新登录（当前密码 FinalPass123）拿到数据，然后「关闭」（清密钥，保留 IDB 与 token）
+    try {
+      await login(pageB, email, 'FinalPass123')
+    } catch (err) {
+      console.log('P8 B 重登失败现场:', JSON.stringify(await pageB.evaluate(() => document.body.innerText.slice(0, 200))))
+      throw err
+    }
+    await sendChat(pageB, 'P8-B本地消息')
+    await pageB.waitForFunction(() => window.__ds_debug.sync.pending === 0, null, { timeout: 30000 }).catch(() => {})
+    await pageB.evaluate(() => sessionStorage.removeItem('chat-demo:master-key'))
+    // A 改密（FinalPass123 → LastPass123）并同步一条
+    await openSettingsData(pageA)
+    await pageA.getByRole('button', { name: '修改密码' }).click()
+    await pageA.getByPlaceholder('当前密码').fill('FinalPass123')
+    await pageA.getByPlaceholder('新密码（至少 8 位）').fill('LastPass123')
+    await pageA.getByPlaceholder('确认密码').fill('LastPass123')
+    await pageA.getByRole('button', { name: '确定' }).last().click()
+    await pageA.waitForTimeout(4000)
+    await sendChat(pageA, 'P8-A改密后同步的消息')
+    await pageA.waitForFunction(() => window.__ds_debug.sync.pending === 0, null, { timeout: 30000 }).catch(() => {})
+    // B 重开：token 还在 → 解锁页；本地旧数据还在（旧密钥加密）
+    await pageB.evaluate(() => location.reload())
+    await pageB.waitForSelector('text=解锁', { timeout: 15000 })
+    // 输入旧密码：应被拒（服务端密码已改）
+    await pageB.getByLabel('密码', { exact: true }).fill('FinalPass123')
+    await pageB.getByRole('button', { name: '解锁' }).click()
+    const oldPwdRejected = await pageB
+      .locator('text=/密码|错误/').first()
+      .isVisible({ timeout: 8000 })
+      .catch(() => false)
+    report('P8 B 用旧密码解锁被拒', oldPwdRejected ? 'PASS' : 'FAIL', '')
+    // 输入新密码：能解锁，但旧数据是旧密钥加密的 → 检测应登出并清空，不残留陈旧明文
+    await pageB.getByLabel('密码', { exact: true }).fill('LastPass123')
+    // 解锁成功瞬间检测会登出并跳转（按钮被卸载），用 JS 点击避免中断
+    await pageB.evaluate(() => {
+      const btn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent.trim() === '解锁')
+      btn?.click()
+    })
+    const bWiped = await pageB
+      .waitForFunction(() => !localStorage.getItem('pocketbase_auth'), null, { timeout: 25000 })
+      .then(() => true)
+      .catch(() => false)
+    report('P8 B 用新密码解锁后检测到异地清空并退出（不残留旧密钥数据）', bWiped ? 'PASS' : 'FAIL', '')
+    if (bWiped) {
+      await pageB.waitForTimeout(3000)
+      const preState = await pageB.evaluate(() => ({
+        body: document.body.innerText.slice(0, 80),
+        hasToken: !!localStorage.getItem('pocketbase_auth'),
+      }))
+      console.log(`    [P8] 退出后状态: body=${JSON.stringify(preState.body)} token=${preState.hasToken}`)
+      const bState = await pageB.evaluate(async () => {
+        const req = indexedDB.open('chat-demo', 12)
+        const dbi = await new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error) })
+        const count = await new Promise((res) => {
+          const tx = dbi.transaction('sessions', 'readonly')
+          const r = tx.objectStore('sessions').count()
+          r.onsuccess = () => res(r.result)
+          r.onerror = () => res(-1)
+        })
+        return { sessions: count }
+      }).catch(() => ({ sessions: -1 }))
+      report('P8 B 本地旧数据已清空', bState.sessions === 0 ? 'PASS' : 'FAIL', `sessions=${bState.sessions}`)
+      // 重登并打开 A 的会话（懒加载拉取），看到 A 同步的新数据
+      await pageB.getByLabel('邮箱', { exact: true }).fill(email)
+      await pageB.getByLabel('密码', { exact: true }).fill('LastPass123')
+      await pageB.getByRole('button', { name: '登录' }).click()
+      await pageB.waitForSelector('text=开启新对话', { timeout: 20000 })
+      await pageB.evaluate(() => window.__ds_debug.select(window.__ds_debug.get().sessions[0].id))
+      await pageB.waitForTimeout(4000)
+      const bSeesNew = await pageB
+        .waitForFunction(HAS_MSG_SCRIPT('P8-A改密后同步的消息'), null, { timeout: 20000 })
+        .then(() => true)
+        .catch(() => false)
+      report('P8 B 重登后看到 A 同步的新数据', bSeesNew ? 'PASS' : 'FAIL', '')
+    }
+  }
 } catch (err) {
   report('套件执行异常', 'FAIL', err.message)
   console.error(err)
