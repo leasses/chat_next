@@ -12,6 +12,10 @@ export const en = {
   sessionLoadFailed: 'Unable to load this chat. Please try again.',
   sessionSaveFailed:
     'Chats or attachments have not been saved locally. Retry before closing this page.',
+  demoBannerText: 'Not signed in — chat history is stored locally and cannot sync',
+  demoBannerLogin: 'Sign in',
+  securityDisclaimer:
+    'This app stores nothing: chats and keys live only in your browser. Any leak is your responsibility.',
   sessionDeleteFailed: 'Unable to delete this chat. Please try again.',
   settings: 'Settings',
   appName: 'API usage demo',

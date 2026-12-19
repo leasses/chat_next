@@ -1,0 +1,28 @@
+/** 体验模式横幅：细条弱提示，不抢眼；整条可点去登录 */
+.banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  padding: 0.25rem 1rem;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: var(--text-secondary, #888);
+  background: var(--banner-bg, rgba(136, 136, 136, 0.1));
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.2s;
+}
+
+.banner:hover {
+  background: var(--banner-bg-hover, rgba(136, 136, 136, 0.16));
+}
+
+.text {
+  opacity: 0.85;
+}
+
+.action {
+  color: var(--accent, #4a7cff);
+  font-weight: 500;
+}

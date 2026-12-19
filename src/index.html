@@ -5,6 +5,13 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="theme-color" content="#ffffff" />
     <title>ChatNext</title>
+    <!-- 内容安全策略：全部资源自托管（无外部 CDN），脚本只允许本包，
+         阻断注入型 XSS 的外联与数据回传；样式/图片按需放开（data:/blob: 供内联图）。
+         frame-ancestors 需 HTTP 头才生效，不在此声明。 -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https:; object-src 'none'; base-uri 'self'; form-action 'self'"
+    />
   </head>
   <body>
     <div id="root"></div>

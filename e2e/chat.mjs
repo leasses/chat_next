@@ -114,9 +114,9 @@ try {
       buffer: png,
     })
     await page.waitForTimeout(500)
-    // 带附件发送
+    // 带附件发送（快捷键路径由 C1-C3/C6 覆盖；附件场景走发送按钮）
     await page.locator('textarea').first().fill('带图片的消息')
-    await page.keyboard.press('Control+Enter')
+    await page.getByRole('button', { name: '发送' }).click()
     const outcome = await page
       .waitForFunction(
         (b) => {

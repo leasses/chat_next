@@ -6,9 +6,13 @@
  *   PB_URL               PocketBase 地址（默认 http://127.0.0.1:8092）
  *   PB_ADMIN_PASSWORD    超管密码（默认 Admin123456）
  *   PB_ADMIN_EMAIL       超管邮箱（默认 admin@chatnext.test）
- *   MOCK_API             第三方网关地址（默认 https://testai.3344775.xyz/）
+ *   MOCK_API             第三方网关地址（默认本地 http://127.0.0.1:8099，
+ *                        run-all 自动启动 e2e/mockServer.mjs；需外部网关时显式指定）
  *   MOCK_MODEL / MOCK_KEY 模型名与密钥（test / sk-test）
  *   E2E_OUT              报告输出目录（默认 e2e/out）
+ *
+ * 注：产品页带严格 CSP（script-src 'self'），会拦截 Playwright 的 waitForFunction
+ * 注入求值——newContext 从 HTML 中移除 CSP meta（仅测试侧，产品 CSP 另行验证）。
  */
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -18,7 +22,9 @@ import { chromium } from 'playwright'
 export const PB_URL = process.env.PB_URL || 'http://127.0.0.1:8092'
 export const PB_ADMIN_EMAIL = process.env.PB_ADMIN_EMAIL || 'admin@chatnext.test'
 export const PB_ADMIN_PASSWORD = process.env.PB_ADMIN_PASSWORD || 'Admin123456'
-export const MOCK_API = process.env.MOCK_API || 'https://testai.3344775.xyz/'
+// 默认走本地 mock 网关（e2e/mockServer.mjs，run-all 自动启动；
+// 单独跑某套件前先 node e2e/mockServer.mjs，或用 MOCK_API 显式覆盖）
+export const MOCK_API = process.env.MOCK_API || 'http://127.0.0.1:8099'
 export const MOCK_MODEL = process.env.MOCK_MODEL || 'test'
 export const MOCK_KEY = process.env.MOCK_KEY || 'sk-test'
 export const APP_NAME = 'Acme' // $app.settings().meta.appName（hook 里拼验证码 hash）
@@ -84,15 +90,37 @@ export async function registerUser(email, password = 'Password123456') {
   return { email, password }
 }
 
-/** 新建一个隔离的浏览器上下文（= 独立设备 profile） */
-export function newContext(browser, { viewport } = {}) {
-  return browser.newContext({ viewport, locale: 'zh-CN', acceptDownloads: true })
+/** 新建一个隔离的浏览器上下文（= 独立设备 profile）。
+ *  注：产品页带严格 CSP（script-src 'self'），会拦截 Playwright 的
+ *  waitForFunction 注入求值——测试侧从 HTML 中移除 CSP meta（产品验证另行覆盖）。 */
+export async function newContext(browser, { viewport } = {}) {
+  const context = await browser.newContext({ viewport, locale: 'zh-CN', acceptDownloads: true })
+  context.route('**/*', async (route) => {
+    if (route.request().resourceType() !== 'document') {
+      return route.continue()
+    }
+    const r = await route.fetch()
+    const html = await r.text()
+    const stripped = html.replace(/<meta[^>]*Content-Security-Policy[^>]*>/gi, '')
+    return route.fulfill({
+      status: r.status(),
+      headers: { ...r.headers(), 'content-type': 'text/html; charset=utf-8' },
+      body: stripped,
+    })
+  })
+  return context
 }
 
-/** 打开并登录；返回 page。自动走注册/登录表单 */
+/** 打开并登录；返回 page。应用默认进体验模式：先点横幅「前往登录」再走登录表单 */
 export async function login(page, email, password) {
   await page.goto(`${PB_URL}/`, { waitUntil: 'domcontentloaded' })
-  await page.getByRole('tab', { name: '登录' }).click()
+  // 体验模式（默认启动态）：点横幅进入登录表单
+  const banner = page.locator('text=点击前往登录').first()
+  if (await banner.isVisible({ timeout: 3000 }).catch(() => false)) {
+    await banner.click()
+    await page.waitForSelector('text=登录', { timeout: 10000 })
+  }
+  await page.getByRole('tab', { name: '登录' }).click().catch(() => {})
   await page.getByLabel('邮箱', { exact: true }).fill(email)
   await page.getByLabel('密码', { exact: true }).fill(password)
   await page.getByRole('button', { name: '登录' }).click()
@@ -146,7 +174,12 @@ export async function serverChangePassword(email, oldPwd, newPwd) {
 /** 功能性判定：用某密码登录后仍停在登录页 → 密码错误被拒 */
 export async function loginRejected(page, email, password) {
   await page.goto(`${PB_URL}/`, { waitUntil: 'domcontentloaded' })
-  await page.getByRole('tab', { name: '登录' }).click()
+  const banner = page.locator('text=点击前往登录').first()
+  if (await banner.isVisible({ timeout: 3000 }).catch(() => false)) {
+    await banner.click()
+    await page.waitForSelector('text=登录', { timeout: 10000 })
+  }
+  await page.getByRole('tab', { name: '登录' }).click().catch(() => {})
   await page.getByLabel('邮箱', { exact: true }).fill(email)
   await page.getByLabel('密码', { exact: true }).fill(password)
   await page.getByRole('button', { name: '登录' }).click()

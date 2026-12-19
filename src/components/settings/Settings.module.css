@@ -573,3 +573,12 @@
 .descriptionLink:hover {
   opacity: 0.8;
 }
+/** 安全提示：设置面板底部常驻免责说明（弱化小字） */
+.securityNote {
+  margin: 0;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--text-tertiary, #999);
+  text-align: center;
+  opacity: 0.85;
+}

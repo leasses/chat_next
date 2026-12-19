@@ -13,6 +13,7 @@ import {
 import { SearchPanel } from '../components/search/SearchPanel.js'
 import { closeSearchPanel } from '../components/search/searchPanelState.js'
 import { SessionView } from '../components/session/SessionView.js'
+import { DemoBanner } from '../components/session/DemoBanner.js'
 import { MobileHeader } from '../components/session/MobileHeader.js'
 import { Welcome } from '../components/session/Welcome.js'
 import { SettingsDialog } from '../components/settings/SettingsDialog.js'
@@ -68,16 +69,17 @@ export const App = () => {
 
   // 文件数、存储空间达到上限时，附件上只显示「上传失败」，原因用 toast 说明
   useEffect(() => onUploadNotice(showToast), [])
-  // 未解锁/退出时不绑定持久化与同步：内存密钥已清空
+  // 本地持久化在体验模式（demo）与就绪态（ready）都要绑：数据只落 IndexedDB；
+  // 同步引擎只在 ready 绑定（demo 下一切同步不工作）
   useEffect(() => {
-    if (authPhase !== 'ready') {
+    if (authPhase !== 'demo' && authPhase !== 'ready') {
       return
     }
     const unbindPersistence = bindChatPersistence()
-    const unbindSync = bindSync()
+    const unbindSync = authPhase === 'ready' ? bindSync() : undefined
     return () => {
       unbindPersistence()
-      unbindSync()
+      unbindSync?.()
     }
   }, [authPhase])
 
@@ -88,9 +90,9 @@ export const App = () => {
   // 移动端选中会话、切换布局后收起抽屉
   useEffect(closeMobileSider, [activeId, isMobile])
 
-  // 进入主界面后加载本地会话列表（解锁时同步引擎已完成全量拉取解密）
+  // 进入主界面后加载本地会话列表（demo 只读本地；ready 时同步引擎已完成全量拉取解密）
   useEffect(() => {
-    if (authPhase === 'ready') {
+    if (authPhase === 'ready' || authPhase === 'demo') {
       void initChat()
     }
   }, [authPhase])
@@ -98,13 +100,14 @@ export const App = () => {
   if (authPhase === 'boot') {
     return null
   }
-  if (authPhase !== 'ready') {
+  if (authPhase === 'login' || authPhase === 'unlock') {
     return <AuthScreen />
   }
 
   return (
     <>
       <div ref={frameRef} className={styles.frame}>
+        {authPhase === 'demo' ? <DemoBanner /> : null}
         {isMobile ? <MobileSider /> : siderCollapsed ? null : <Sider />}
         <main className={styles.main}>
           {saveError ? (

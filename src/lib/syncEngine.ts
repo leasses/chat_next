@@ -410,6 +410,9 @@ async function pushOne(cid: string, isRetry = false): Promise<void> {
   }
 }
 
+/** 供 authStore 等读取当前会话摘要列表（云端视角） */
+export const listSummaries = (): Promise<ConvSummary[]> => listConversationSummaries()
+
 // ---------- 拉取 ----------
 
 /**

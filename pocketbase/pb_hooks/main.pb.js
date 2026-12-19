@@ -515,8 +515,14 @@ routerAdd('POST', '/api/llm/forward', (c) => {
   if (!target || !payload) {
     throw new BadRequestError('缺少 url 或 body')
   }
-  if (target.indexOf('https://') !== 0) {
-    throw new BadRequestError('只允许 https 目标')
+  // 生产目标强制 https；本机回环（http://127.0.0.1|localhost）放行——
+  // 本地自建 LLM（ollama 等）常用 http 回环地址，便于自托管用户接入
+  const isLoopbackHttp =
+    target.indexOf('http://127.0.0.1') === 0 ||
+    target.indexOf('http://localhost') === 0 ||
+    target.indexOf('http://[::1]') === 0
+  if (target.indexOf('https://') !== 0 && !isLoopbackHttp) {
+    throw new BadRequestError('只允许 https 目标（本机回环除外）')
   }
   if (!/\/(messages|chat\/completions)\/?$/.test(target)) {
     throw new BadRequestError('目标必须是 messages 或 chat/completions 端点')

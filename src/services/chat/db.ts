@@ -268,7 +268,11 @@ export const renameSession = async (id: string, title: string): Promise<void> =>
 }
 
 /** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
-export const deleteSession = async (sessionId: string): Promise<void> => {
+/**
+ * 只删除本地会话（不动云端）：用于登录对账——云端同 cid 的本地旧副本作废，
+ * 后续懒加载从云端拉取。不能走 deleteSession（会联动删除云端记录）。
+ */
+export const deleteSessionLocal = async (sessionId: string): Promise<void> => {
   const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
   await Promise.all([
     (async () => {
@@ -289,6 +293,10 @@ export const deleteSession = async (sessionId: string): Promise<void> => {
     })(),
     tx.done,
   ])
+}
+
+export const deleteSession = async (sessionId: string): Promise<void> => {
+  await deleteSessionLocal(sessionId)
   // 本地删除成功后同步删除服务端密文记录
   syncHooks.onDeleted(sessionId)
 }

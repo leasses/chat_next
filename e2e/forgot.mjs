@@ -152,7 +152,11 @@ try {
         sessionStorage.removeItem('chat-demo:master-key')
       })
       await page.evaluate(() => location.reload())
-      await page.waitForSelector('text=登录', { timeout: 15000 })
+      // 体验模式下点横幅进登录表单（等待邮箱输入框就绪）
+      if (await page.locator('text=点击前往登录').first().isVisible({ timeout: 8000 }).catch(() => false)) {
+        await page.locator('text=点击前往登录').first().click()
+        await page.waitForSelector('input[type="email"]', { timeout: 10000 })
+      }
       // 重新登录（密码不变；salt 已轮换 → 新密钥）
       await page.getByLabel('邮箱', { exact: true }).fill(email)
       await page.getByLabel('密码', { exact: true }).fill(password)

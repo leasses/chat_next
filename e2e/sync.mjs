@@ -113,11 +113,19 @@ try {
   {
     // 屏蔽 A 的 realtime：A 收不到 B 的推送 → 基线过期 → push 409 → 以服务端为准
     await pageA.route(`${PB_URL}/api/collections/conversations/subscribe*`, (route) => route.abort())
-    await sendChat(pageA, 'A的冲突消息')
+    // B 先推、A 后推：A 的 push 必然撞上已被 B 更新的记录（409）→ 拉回服务端版本
     await openSessionByTitle(pageB, '')
     await sendChat(pageB, 'B的冲突消息')
-    await pageA.waitForTimeout(4000) // 等双方推送结算
+    // 等 B 的推送真正落库（B 的同步队列清空），再让 A 推 —— 保证 A 撞 409
+    await pageB.waitForFunction(() => window.__ds_debug.sync.pending === 0, null, { timeout: 30000 }).catch(() => {})
+    await pageA.waitForTimeout(2000)
+    await sendChat(pageA, 'A的冲突消息')
+    await pageA.waitForTimeout(4000) // 等双方推送结算（A 的 409 → pullOne 对账）
     await pageA.unroute(`${PB_URL}/api/collections/conversations/subscribe*`)
+    // A 对账拉取后刷新页面：缓存命中不会重载，刷新即重读库（服务端权威版本）
+    await pageA.evaluate(() => location.reload())
+    await pageA.waitForSelector('text=开启新对话', { timeout: 30000 }).catch(() => {})
+    await openSessionByTitle(pageA, '')
     const aMsgs = await pageA.evaluate(() => {
       const st = window.__ds_debug.get()
       const c = st.sessionCache[st.activeId]

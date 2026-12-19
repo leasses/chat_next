@@ -74,6 +74,11 @@ const SettingsContent = () => {
         closable
         className={styles.dialog}
         mainClassName={styles.dialogMain}
+        footer={
+          <p className={styles.securityNote}>
+            {t('securityDisclaimer')}
+          </p>
+        }
         onClose={() => {
           if (!historyDelete.busy) {
             closeSettings()

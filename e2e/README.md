@@ -1,8 +1,8 @@
 # 端到端测试（e2e）
 
 用 Playwright 驱动真实浏览器，验证功能、多端同步、忘记密码清空重建、
-设置面板、大会话性能与流量、边缘场景。全部走第三方网关 mock
-（`MOCK_API`，默认 https://testai.3344775.xyz/），不消耗 DeepSeek 官方额度。
+设置面板、大会话性能与流量、边缘场景、体验模式。默认走本地 mock 网关
+（`e2e/mockServer.mjs`），不消耗 DeepSeek 官方额度；可通过 `MOCK_API` 覆盖。
 
 ## 前置
 
@@ -16,7 +16,7 @@
 ## 运行
 
 ```bash
-npm run test:e2e          # 全部套件
+npm run test:e2e          # 全部套件（自动起本地 mock 网关）
 npm run test:e2e:chat     # 聊天功能（发送/换行/多会话/开关/附件/防重复）
 npm run test:e2e:settings # 设置面板（主题/语言/音色/位置/通道/Key/账号/导入导出）
 npm run test:e2e:forgot   # 忘记密码：入口/死代码检查/ResetDialog/清空重建/密文
@@ -24,7 +24,11 @@ npm run test:e2e:pwd      # 改密跨端：A 改密 → B 端反应/旧密码拒
 npm run test:e2e:sync     # 双端实时/多轮/标题/冲突/大会话增量流量/删除/无明文
 npm run test:e2e:edge     # 刷新免解锁/断网重连/轮询降级/自愈/三端冲突/限流
 npm run test:e2e:monkey   # 40 轮随机操作风暴：稳定性与一致性
+npm run test:e2e:demo     # 体验模式：免登录可用/本地数据/登录对账/退出回体验模式
 ```
+
+未指定 `MOCK_API` 时自动启动本地 mock 网关（`e2e/mockServer.mjs`，端口 8099），
+避免外部 mock 抖动/宕机污染回归结果。单独跑某套件可先 `node e2e/mockServer.mjs &`。
 
 ## 套件与用例
 
@@ -37,6 +41,7 @@ npm run test:e2e:monkey   # 40 轮随机操作风暴：稳定性与一致性
 | sync | S1 实时+懒加载、S2 多轮单记录、S3 标题同步、S4 冲突收敛、S5 大会话增量流量与延迟、S6 删除同步、S7 服务端无明文 |
 | edge | E1 刷新免解锁、E2 新标签页需解锁、E3 断网补推、E4 SSE 降级轮询、E5 基线损坏自愈、E6 三端交错推送收敛、E7 长对话一致性、E8 验证码限流、E9 错误密码、E10 删除无残留 |
 | monkey | 40 轮随机操作（发消息/开新会话/切换/重命名/设置/主题/刷新/锁屏）→ 无崩溃 + 内存/库/base 三方一致 + 服务端无明文 |
+| demo | D1 打开即体验模式（横幅常驻、本地可用、**无需密钥无加密**）、D2 刷新免密码回体验模式、D3 云空登录体验数据原样保留＋首条消息上云、D4 云端同 cid 本地清空后懒加载云端版本、D5 退出回体验模式（本地已清） |
 
 问题与细节见 [REPORT.md](./REPORT.md)。
 

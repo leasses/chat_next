@@ -26,7 +26,7 @@ import * as db from '../services/chat/db.js'
 import { setApiKeyMemory, useSettings } from '../services/settings.js'
 import { translate } from '../i18n/index.js'
 
-export type AuthPhase = 'boot' | 'login' | 'unlock' | 'ready'
+export type AuthPhase = 'boot' | 'demo' | 'login' | 'unlock' | 'ready'
 
 type AuthState = {
   phase: AuthPhase
@@ -109,15 +109,27 @@ const friendlyError = (error: unknown): string => {
     : translate('errGeneric', { message })
 }
 
-// 启动：SDK 恢复的会话有效则进入解锁态，否则登录态
+// 启动：SDK 恢复的会话有效则进入解锁态，否则进入体验模式（本地可用、无同步），
+// 点击横幅再登录；登录表单仅在点「前往登录」后出现
 const user = currentUser()
 setState({
-  phase: user ? 'unlock' : 'login',
+  phase: user ? 'unlock' : 'demo',
   email: user?.email ?? '',
 })
 
-/** 用已解锁的主密钥启动同步并进入主界面 */
+/**
+ * 用已解锁的主密钥启动同步并进入主界面。
+ * 登录（含从体验模式登录）后的数据对账：云端为权威——云端存在的同 cid
+ * 本地会话一律清掉（后续懒加载自动从云端拉最新版）；云端 0 数据时啥也不干
+ * （体验模式攒下的本地数据原样保留，首次聊天即上云）。
+ */
 const enterReady = async (uid: string, key: CryptoKey): Promise<void> => {
+  // 登录（含从体验模式登录）后的数据对账：云端为权威——云端存在的同 cid
+  // 本地会话一律清掉（占位摘要随后由 sync.start 的 merge 写入，懒加载自动拉最新版）；
+  // 云端 0 数据时啥也不干（体验模式攒下的本地数据原样保留，首次聊天即上云）。
+  // 必须在 sync.start 之前：start 的 merge 会为云端会话写入本地占位摘要，
+  // 若在其后删会把占位摘要一起删掉，导致后续无法懒加载。
+  await reconcileAgainstCloud()
   const result = await sync.start(uid, key)
   if (!result.ok) {
     sync.stop()
@@ -132,10 +144,35 @@ const enterReady = async (uid: string, key: CryptoKey): Promise<void> => {
   setState({ phase: 'ready', busy: false, error: null })
 }
 
+/** 云端有会话而本地同 cid 的也删除（以云端为准）；云端 0 会话则不动本地 */
+const reconcileAgainstCloud = async (): Promise<void> => {
+  const remote = await sync.listSummaries()
+  if (remote.length === 0) {
+    return
+  }
+  const local = await db.loadSessionSummaries()
+  for (const session of local) {
+    if (remote.some((item) => item.cid === session.id)) {
+      // 云端已有同 cid：本地（可能的体验模式旧版本）作废，懒加载时拉云端。
+      // 只删本地——不能走 deleteSession（会联动删除云端记录）；
+      // base 基线一并清掉，否则 checkRemoteUpdate 见 crc 一致会跳过拉取。
+      await db.deleteSessionLocal(session.id)
+      await db.clearBase(session.id)
+    }
+  }
+}
+
 export const actions = {
   setPbUrl(url: string): void {
     if (url && url !== getPbUrl()) {
       setPbUrl(url) // 内部会刷新页面
+    }
+  },
+
+  /** 体验模式横幅点击：进入登录（demo → login） */
+  enterDemoLogin(): void {
+    if (useAuthStore.getState().phase === 'demo') {
+      setState({ phase: 'login' })
     }
   },
 
@@ -292,7 +329,7 @@ export const actions = {
     setState({ phase: 'unlock', error: null, needsWipe: false })
   },
 
-  /** 退出登录：锁定 + 清服务端凭据 + 清本地明文 */
+  /** 退出登录：同步停、清服务端凭据与本地明文 → 体验模式（数据已清除，不回登录页） */
   async logout(): Promise<void> {
     sync.stop()
     resetForLock()
@@ -305,7 +342,7 @@ export const actions = {
       console.error('[auth] wipe local failed', error)
     }
     pb.authStore.clear()
-    setState({ phase: 'login', email: '', error: null, needsWipe: false })
+    setState({ phase: 'demo', email: '', error: null, needsWipe: false })
   },
 }
 

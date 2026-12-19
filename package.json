@@ -1,6 +1,6 @@
 {
   "name": "chatnext",
-  "version": "12",
+  "version": "13",
   "description": "ChatNext — 自托管的多端同步加密 AI 对话前端（DeepSeek 官方 + 第三方网关）",
   "license": "MIT",
   "private": true,
@@ -19,7 +19,8 @@
     "test:e2e:sync": "node e2e/sync.mjs",
     "test:e2e:edge": "node e2e/edge.mjs",
     "test:e2e:monkey": "node e2e/monkey.mjs",
-    "test:e2e:pwd": "node e2e/pwd.mjs"
+    "test:e2e:pwd": "node e2e/pwd.mjs",
+    "test:e2e:demo": "node e2e/demo.mjs"
   },
   "dependencies": {
     "@types/katex": "^0.16.5",
