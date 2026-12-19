@@ -60,6 +60,8 @@ const POLL_INTERVAL = 5_000
 
 let userId: string | null = null
 let unlocked = false
+/** 网络恢复/前台事件监听只绑一次 */
+let netListenersBound = false
 
 /**
  * 异地改密/清空检测（服务端权威，不依赖 token 失效信号）：
@@ -220,6 +222,25 @@ function schedulePush(): void {
   }, PUSH_DELAY)
 }
 
+/** 按队列中最早的计划推送时间安排下一次 flush（backoff 生效） */
+function schedulePushAt(): void {
+  if (pushTimer) {
+    clearTimeout(pushTimer)
+  }
+  let earliest = Infinity
+  for (const t of outbox.values()) {
+    if (t < earliest) earliest = t
+  }
+  if (earliest === Infinity) {
+    return
+  }
+  const delay = Math.max(0, earliest - Date.now())
+  pushTimer = setTimeout(() => {
+    pushTimer = null
+    void flushOutbox()
+  }, delay)
+}
+
 const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
 
 /** 推送队列：逐会话算 diff → 上传 */
@@ -239,7 +260,19 @@ export async function flushOutbox(): Promise<void> {
         console.error('[sync] push failed', cid, error)
         const attempts = (pushFailures.get(cid) ?? 0) + 1
         pushFailures.set(cid, attempts)
-        if (attempts <= 2) {
+        const status = (error as { status?: number }).status
+        const isNetwork = status === 0 || (error as { isAbort?: boolean }).isAbort
+        if (isNetwork) {
+          // 网络层失败（断网/请求被中断）：不丢弃，指数退避持续重试——恢复网络后
+          // 必须把离线期间的消息补推上去（P3：曾因重试上限丢弃导致消息丢失）。
+          // 页面隐藏时 flushOutbox 直接返回，重试自然暂停。
+          if (attempts <= 6) {
+            outbox.set(cid, Date.now() + Math.min(30000, 1000 * 2 ** Math.min(attempts, 5)))
+            retry = true
+            continue
+          }
+          pushFailures.delete(cid)
+        } else if (attempts <= 2) {
           outbox.set(cid, Date.now())
           retry = true
         } else {
@@ -248,7 +281,13 @@ export async function flushOutbox(): Promise<void> {
       }
     }
     if (retry || outbox.size > 0) {
-      schedulePush()
+      // 有带退避时间的待推项时按最早计划时间调度，否则按防抖间隔
+      const hasFuture = [...outbox.values()].some((t) => t > Date.now())
+      if (hasFuture) {
+        schedulePushAt()
+      } else {
+        schedulePush()
+      }
     }
   } finally {
     flushing = false
@@ -758,6 +797,17 @@ export async function start(uid: string, key: CryptoKey): Promise<{ ok: boolean;
   await subscribeRealtime()
   if (!realtimeConnected) {
     startPolling()
+  }
+
+  // 断网期间积压的推送：网络恢复/页面回到前台时立即补推（P3）
+  if (typeof window !== 'undefined' && !netListenersBound) {
+    netListenersBound = true
+    window.addEventListener('online', () => void flushOutbox())
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        void flushOutbox()
+      }
+    })
   }
 
   setSyncHooks({
