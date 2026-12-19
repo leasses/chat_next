@@ -60,20 +60,6 @@ export async function db(action, body = {}, method = 'GET') {
   return { status: res.status, data: await res.json().catch(() => null) }
 }
 
-/** 按记录更新字段（PATCH /records/{id}），用于盐/crc 等写入 */
-export async function updateRecord(action, id, fields) {
-  const token = await adminToken()
-  const res = await fetch(`${PB_URL}/api/collections/${action}/records/${id}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify(fields),
-  })
-  if (!res.ok) {
-    throw new Error(`update ${action}/${id} failed: ${res.status} ${await res.text()}`)
-  }
-  return res.json()
-}
-
 /** 注册并登录：直接用 000000 验证码（hash 与 hook 算法一致），跳过真实邮件 */
 export async function registerUser(email, password = 'Password123456') {
   const code = '000000'
@@ -96,16 +82,6 @@ export async function registerUser(email, password = 'Password123456') {
     throw new Error(`register failed: ${res.status} ${await res.text()}`)
   }
   return { email, password }
-}
-
-/** 用户登录拿 token（管理侧校验用） */
-export async function userToken(email, password) {
-  const res = await fetch(`${PB_URL}/api/collections/users/auth-with-password`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ identity: email, password }),
-  })
-  return (await res.json()).token
 }
 
 /** 新建一个隔离的浏览器上下文（= 独立设备 profile） */
@@ -143,30 +119,6 @@ export async function waitPasswordWorks(email, password, timeoutMs = 15000) {
   while (Date.now() < deadline) {
     if (await verifyPassword(email, password)) return true
     await new Promise((r) => setTimeout(r, 500))
-  }
-  return false
-}
-
-/**
- * 通过 UI 修改密码（带验证与重试）：打开设置 → 修改密码 → 提交 → 服务端确认新密码可登录。
- * 改密链路是整套跨端测试的地基，必须确保真正落库，不靠 UI 表面状态判断。
- */
-export async function changePasswordViaUI(page, email, oldPwd, newPwd, { retries = 1 } = {}) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    if (attempt > 0) {
-      // 重试：重新打开设置
-      console.log(`    [改密] 第 ${attempt + 1} 次尝试（上次未落库）`)
-    }
-    await openSettingsData(page)
-    await page.getByRole('button', { name: '修改密码' }).click()
-    await page.getByPlaceholder('当前密码').fill(oldPwd)
-    await page.getByPlaceholder('新密码（至少 8 位）').fill(newPwd)
-    await page.getByPlaceholder('确认密码').fill(newPwd)
-    await page.getByRole('button', { name: '确定' }).last().click()
-    // 服务端确认：新密码可登录才算成功（异步生效，轮询）
-    if (await waitPasswordWorks(email, newPwd, 15000)) {
-      return true
-    }
   }
   return false
 }
@@ -210,14 +162,6 @@ export async function openApp(page) {
 }
 
 /** 等待主界面就绪并返回当前激活会话摘要（无会话返回 null） */
-export async function activeSession(page, timeout = 15000) {
-  return page.waitForFunction(() => {
-    const state = window.__ds_debug?.get()
-    const active = state?.activeId
-    return active ? { id: active, title: state.sessionCache[active]?.title ?? '' } : null
-  }, { timeout }).catch(() => null)
-}
-
 /** 在当前输入框发送一条消息并等待回复完成（mock 为非流式，回复整体到达后 status=done） */
 export async function sendChat(page, text, { expectReply = true, timeout = 30000 } = {}) {
   const before = await countMessages(page)

@@ -72,7 +72,17 @@ export async function loadSecretIntoMemory(): Promise<void> {
 
 /** API Key 变更后加密上行；null 表示删除 */
 
-export async function pushSecret(apiKey: string | null): Promise<void> {
+/** 串行化：并发调用（如设置面板连点、通道与 Key 同时保存）时按序执行，
+ *  避免 find-then-create 竞态（重复创建 400 / SDK 自动取消中断）。 */
+let secretQueue: Promise<void> = Promise.resolve()
+export function pushSecret(apiKey: string | null): Promise<void> {
+  const run = secretQueue.then(() => pushSecretNow(apiKey))
+  // 队列吞掉异常，保证后续调用不被前一次失败卡住
+  secretQueue = run.catch(() => {})
+  return run
+}
+
+async function pushSecretNow(apiKey: string | null): Promise<void> {
   const user = currentUser()
   const key = getMasterKey()
   if (!user || !key) {

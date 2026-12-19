@@ -229,7 +229,9 @@ function schedulePushAt(): void {
   }
   let earliest = Infinity
   for (const t of outbox.values()) {
-    if (t < earliest) earliest = t
+    if (t < earliest) {
+      earliest = t
+    }
   }
   if (earliest === Infinity) {
     return

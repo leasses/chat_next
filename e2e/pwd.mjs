@@ -40,7 +40,6 @@ await pageB.waitForTimeout(3000) // 等 B 拉取密文
 const bBases = await pageB.evaluate(() => window.__ds_debug.bases())
 const bBase = bBases[await pageB.evaluate(() => window.__ds_debug.get().activeId)]
 const bBaseLen = bBase ? bBase.baseLen : 0
-console.log(`    [P0] B 会话数=${bBases ? Object.keys(bBases).length : 0} 基线=${bBaseLen}B`)
 report('P0 云端已有共同会话密文', bBaseLen > 100 ? 'PASS' : 'FAIL', `B 基线=${bBaseLen}B`)
 
 try {
@@ -260,7 +259,6 @@ try {
         })
       return { sessions: await count('sessions'), summaries: await count('sessionSummaries') }
     }).catch(() => ({ sessions: -1, summaries: -1 }))
-    console.log(`    [P6] IDB sessions=${cState.sessions} summaries=${cState.summaries}`)
     report('P6 离线端本地聊天数据已清空', cState.sessions === 0 ? 'PASS' : 'FAIL', `sessions=${cState.sessions}`)
     await ctxC.close()
   }
@@ -293,7 +291,6 @@ try {
       `${PB_URL}/api/collections/conversations/records?filter=${encodeURIComponent(`user = "${userRec.id}"`)}&_limit=200`,
       { headers: { Authorization: `Bearer ${await adminToken()}` } }
     ).then((r) => r.json())
-    console.log(`    [P7] 服务端记录数=${convs7.items.length}（应 ≥1：别处上传的新记录）`)
     // B 联网（restore 路径）
     await pageB.unroute(`${PB_URL}/api/**`)
     await pageB.waitForTimeout(800)
