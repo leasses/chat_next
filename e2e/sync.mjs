@@ -6,7 +6,7 @@ import { chromium } from 'playwright'
 import {
   PB_URL, registerUser, newContext, login, openApp, sendChat, countMessages,
   syncInfo, basesInfo, sessionTitles, openSessionByTitle, renameSession,
-  importBigArchive, attachTraffic, report, section, adminToken, db, ensureOut,
+  importBigArchive, attachTraffic, report, section, results, adminToken, db, ensureOut,
   openSettingsData, closeSettings, configureMockProvider,
 } from './lib.mjs'
 
@@ -183,7 +183,6 @@ try {
       await login(pageB, email, password)
       bTokenBefore = true
     }
-    console.log(`    [S5] B 重载前 token=${bTokenBefore}，B 日志=${JSON.stringify(bLogs.slice(-3))}`)
     await pageB.evaluate(() => location.reload())
     try {
       await pageB.waitForSelector('text=开启新对话', { timeout: 30000 })

@@ -35,6 +35,7 @@ import {
   downloadCipherTail,
   findConversationByCid,
   isUnauthorized,
+  isTokenLive,
   listConversationSummaries,
   pb,
   updateConversation,
@@ -44,6 +45,14 @@ import {
 import { setSyncHooks, clearSyncHooks } from '../services/chat/syncHooks.js'
 import type { Session } from '../services/chat/types.js'
 
+/** 本机最近一次改密的时间戳；用于区分 404 的两种来源：
+ *  本机改密（记录被自己的改密清空 → 重建记录）vs 异地改密（→ 登出清空）。 */
+let ownPasswordChangeAt = 0
+const OWN_CHANGE_WINDOW = 10 * 60 * 1000
+export const markOwnPasswordChange = (): void => {
+  ownPasswordChangeAt = Date.now()
+}
+
 /** 推送节流：用户连续输入时合并成一次上传 */
 const PUSH_DELAY = 1200
 /** 仅 SSE 断开时轮询；5s 一次 */
@@ -51,6 +60,43 @@ const POLL_INTERVAL = 5_000
 
 let userId: string | null = null
 let unlocked = false
+
+/**
+ * 异地改密/清空检测（服务端权威，不依赖 token 失效信号）：
+ * PB 0.22.10 在用户改密（self-PATCH 带 oldPassword）时会把旧 token 真正作废——
+ * 旧 token 仍能通过签名校验，但服务端按匿名处理：摘要列表对该 token 恒为空，
+ * 写入被记录规则拒绝（400）。本机却持有该账号的会话数据 → 结论唯一：
+ * 异地改密/清空 → 登出并清空本地，登录后以新密钥重新拉取。
+ * 网络错误不误判（返回 false 由调用方按错误处理）。
+ */
+async function detectRemoteWipe(): Promise<boolean> {
+  const localSummaries = await db.loadSessionSummaries()
+  if (localSummaries.length === 0) {
+    return false
+  }
+  // 本机刚改过密码（10 分钟内）：此时服务端为空是自己的改密所致，不是异地改密，
+  // 静默期结束后再恢复检测（避免误判）。
+  if (Date.now() - ownPasswordChangeAt < OWN_CHANGE_WINDOW) {
+    return false
+  }
+  try {
+    const remote = await listConversationSummaries()
+    if (remote.length > 0) {
+      return false
+    }
+    // 服务端为空还可能是「全新账号 + 本地仅导入未推送」——token 完好时不该登出。
+    // 改密的确定性特征是 token 已作废（读 auth 记录 404）：只有 token 死了才判定
+    // 异地改密/清空。
+    if (await isTokenLive()) {
+      return false
+    }
+    // eslint-disable-next-line no-console
+    console.warn('[sync] remote-wipe detection: local sessions exist, server empty, token dead → logout')
+    return true
+  } catch {
+    return false
+  }
+}
 /** 主密钥（会话加解密在 Worker 里做；secretSync 复用同一把做 AES-GCM） */
 let masterKey: CryptoKey | null = null
 let pushTimer: ReturnType<typeof setTimeout> | null = null
@@ -267,17 +313,38 @@ async function pushOne(cid: string, isRetry = false): Promise<void> {
         record = await createConversation(current, payload)
       }
     } catch (error) {
+      if (isUnauthorized(error)) {
+        logout()
+        return
+      }
       const status = (error as { status?: number }).status
-      if (status === 404 || isUnauthorized(error)) {
-        // 401：token 失效；404：记录不存在——通常意味着该账号在别处改密/清空
-        //（tokenKey 轮换后记录被删）。旧 token 已失效，继续用只是静默失败，
-        // 与 401 同等处理：登出并清空本地。
+      if (status === 404) {
+        if (Date.now() - ownPasswordChangeAt < OWN_CHANGE_WINDOW) {
+          // 本机刚改过密码：记录被自己的改密清空 → 清掉过期基线，以新密钥全量重建记录
+          await db.clearBase(cid)
+          return pushOne(cid, true)
+        }
+        // 异地改密/清空：本机没改过密码，记录却消失了 → 旧密钥的数据已被重置，
+        // 继续用只是静默失败 → 登出并清空本地。
         logout()
         return
       }
       if (status === 409) {
         // 冲突：以服务端为准
         await pullOne(cid, true)
+        return
+      }
+      // 写入被拒（400/500 等）：先排除「旧 token 已被改密作废」——服务端对该
+      // token 的摘要列表为空而本机却有会话数据时是确定性信号。区分「异地改密」
+      // 与「真的坏了」：服务端尚有数据 → token 有效，是真实错误，走下面的重试。
+      // 仅对本设备此前已同步过的会话（无基线的全新首传不是改密信号，而是
+      // 载荷问题，重试即可，不能据此登出）。
+      if (
+        (status === 400 || status === 500) &&
+        base &&
+        (await detectRemoteWipe())
+      ) {
+        logout()
         return
       }
       if (status === 400 && !isRetry) {
@@ -359,6 +426,13 @@ async function pullOneNow(cid: string, force = false): Promise<void> {
     // meta = 摘要（含 record id / crc / size）
     const meta = await findConversationByCid(cid)
     if (!meta) {
+      // 服务端查不到这条会话（listRule 过滤后）：若是异地改密，旧 token 被降级
+      // 为匿名，任何查询都为空 → 登出；服务端仍有其它会话 → 该会话确实不在服务端
+      // （别处删除）→ 丢弃本地基线。
+      if (await detectRemoteWipe()) {
+        logout()
+        return
+      }
       return
     }
     const base = await db.loadBase(cid)
@@ -373,7 +447,24 @@ async function pullOneNow(cid: string, force = false): Promise<void> {
 
     let session: Session
     try {
-      const { plain, crc } = await decryptCipher(cid, newCipher)
+      let result: { plain: string; crc: number }
+      try {
+        result = await decryptCipher(cid, newCipher)
+      } catch (decryptError) {
+        // 下载内容与服务端 crc 一致但本机密钥解不开 → 密钥已过期（异地改密/清空重建后
+        // 别人用新密钥重推了同一 cid）。这是确定性信号：任何正常同步都不会出现
+        // 「crc 完好却解不开」。强制登出并清空本地，登录后以新密钥重新拉取。
+        const serverCrc = meta.crc >>> 0
+        const downloadedCrc = await cipherCrc(newCipher).catch(() => -1)
+        if (downloadedCrc === serverCrc) {
+          // eslint-disable-next-line no-console
+          console.warn('[sync] cipher crc ok but decrypt failed → key outdated, logout', cid)
+          logout()
+          return
+        }
+        throw decryptError
+      }
+      const { plain, crc } = result
       if (crc !== (meta.crc >>> 0)) {
         // 下载内容与服务端记录不一致：密文被截断或中途被改写，丢弃基线下次整段重下
         // eslint-disable-next-line no-console
@@ -425,6 +516,24 @@ export async function checkRemoteUpdate(cid: string): Promise<void> {
   try {
     const meta = await findConversationByCid(cid)
     if (!meta) {
+      // 服务端没有这条会话：先排除「异地改密（旧 token 被降级为匿名，任何查询
+      // 都为空而本机却有会话数据）」——这是确定性信号，登出并清空。
+      if (await detectRemoteWipe()) {
+        logout()
+        return
+      }
+      // 否则：本机却有已同步的密文基线 → 别处删除了该会话且 realtime 事件没送达
+      // → 丢弃这些基线（服务端权威），不登出。
+      const localBases = await db.loadAllBases()
+      if (localBases.length > 0) {
+        const serverCids = new Set((await listConversationSummaries()).map((item) => item.cid))
+        const localSummaryIds = new Set((await db.loadSessionSummaries()).map((s) => s.id))
+        for (const base of localBases) {
+          if (localSummaryIds.has(base.cid) && !serverCids.has(base.cid)) {
+            await db.clearBase(base.cid)
+          }
+        }
+      }
       return
     }
     const base = await db.loadBase(cid)
@@ -438,7 +547,7 @@ export async function checkRemoteUpdate(cid: string): Promise<void> {
       return
     }
     // eslint-disable-next-line no-console
-    console.warn('[sync] remote update check failed', cid, error)
+    console.warn('[sync] remote update check failed', cid, String(error).slice(0, 120))
   }
 }
 
@@ -612,24 +721,24 @@ export async function start(uid: string, key: CryptoKey): Promise<{ ok: boolean;
     setSummarySyncing(true)
     const remote = await listConversationSummaries()
     await mergeSummaryIntoLocal(remote)
-    // 异地改密/清空检测：本机持有已同步密文基线的会话，在服务端摘要里已不存在
-    // （改密 hook 删掉该用户全部 conversations；A 改密后又同步的新记录是新 cid，
-    //  不影响本机旧会话的缺失判断——按 cid 逐个比对，服务端有几条别处上传的记录都能检出）。
-    // 本地摘要还在说明不是本机删除的。
+    // 异地改密检测（服务端权威）：token 已被改密作废时，本机持有的会话数据
+    // 在服务端摘要里全部消失（改密 hook 删掉该用户全部 conversations；此后
+    // 新设备用新密钥重推的是新记录）。本地摘要还在说明不是本机删除的。
     // （tokenKey 轮换在本部署的改密路径下不必然生效，不能只依赖 401 检测。）
+    if (await detectRemoteWipe()) {
+      logout()
+      return { ok: false, reason: 'network' }
+    }
+    // 服务端仍有数据但个别本地已同步会话缺失：仅丢弃这些基线（服务端权威），不登出。
     const localBases = await db.loadAllBases()
     if (localBases.length > 0) {
       const serverCids = new Set(remote.map((item) => item.cid))
       const localSummaries = await db.loadSessionSummaries()
       const localSummaryIds = new Set(localSummaries.map((s) => s.id))
-      const wiped = localBases.some(
-        (base) => localSummaryIds.has(base.cid) && !serverCids.has(base.cid)
-      )
-      if (wiped) {
-        // eslint-disable-next-line no-console
-        console.warn('[sync] remote-wipe detection: local synced conversations missing on server → logout')
-        logout()
-        return { ok: false, reason: 'network' }
+      for (const base of localBases) {
+        if (localSummaryIds.has(base.cid) && !serverCids.has(base.cid)) {
+          await db.clearBase(base.cid)
+        }
       }
     }
   } catch (error) {

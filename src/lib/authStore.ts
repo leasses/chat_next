@@ -238,6 +238,8 @@ export const actions = {
       const authUser = await signIn(user.email, newPassword)
       const key = await deriveKey(newPassword, authUser.crypto_salt ?? user.crypto_salt)
       writeStoredKey(await exportMasterKey(key))
+      // 标记本机改密：后续 push 遇 404 时按「本机改密」处理（重建记录）而非登出
+      sync.markOwnPasswordChange()
       // 改密即换主密钥：本机聊天数据一并清空，登录后从服务器重新拉取
       // （服务端已被 hook 清空，与其它设备一致地进入空状态，避免旧密钥残留的陈旧视图）
       try {

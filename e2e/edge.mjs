@@ -4,7 +4,7 @@
  */
 import { chromium } from 'playwright'
 import {
-  PB_URL, registerUser, newContext, login, openApp, report, section,
+  PB_URL, registerUser, newContext, login, openApp, report, section, results,
   ensureOut, adminToken, db, sendChat, countMessages, syncInfo,
   openSessionByTitle, mockOffline, corruptBase, sessionTitles,
   configureMockProvider, HAS_MSG_SCRIPT,
@@ -72,12 +72,32 @@ try {
       .then(() => true)
       .catch(() => false)
     await pageA.waitForTimeout(1500)
+    // 诊断：A 的补推是否真的落库（服务端记录 size 增长）
+    const userRec = (await db('users', { filter: `email = "${email}"` }, 'GET')).data.items[0]
+    const convsNow = await fetch(
+      `${PB_URL}/api/collections/conversations/records?filter=${encodeURIComponent(`user = "${userRec.id}"`)}&_limit=200`,
+      { headers: { Authorization: `Bearer ${await adminToken()}` } }
+    ).then((r) => r.json())
+    const aCid0 = await pageA.evaluate(() => window.__ds_debug.get().activeId)
+    const recNow = convsNow.items.find((r) => r.cid === aCid0)
+    console.log(`    [E3诊断] 服务端记录: ${convsNow.items.length} 条, cid X size=${recNow?.size ?? '无记录'}, A日志=${JSON.stringify(await pageA.evaluate(() => window.__ds_debug.sync.pending))}`)
     // B 重载拿最新摘要，再打开 A 的会话拉正文
     await pageB.evaluate(() => location.reload())
     await pageB.waitForSelector('text=开启新对话', { timeout: 20000 }).catch(() => {})
     const aCid = await pageA.evaluate(() => window.__ds_debug.get().activeId)
     await pageB.evaluate((id) => window.__ds_debug.select(id), aCid)
     await pageB.waitForTimeout(3000)
+    const bDiag = await pageB.evaluate((id) => {
+      const st = window.__ds_debug.get()
+      const c = st.sessionCache[id]
+      return {
+        activeId: st.activeId,
+        cacheMsgs: c ? c.messages.length : -1,
+        lastText: c ? (typeof c.messages.at(-1)?.content === 'string' ? c.messages.at(-1).content : String(c.messages.at(-1)?.content).slice(0, 40)) : '(no cache)',
+        bases: Object.keys(window.__ds_debug ? {} : {}).length,
+      }
+    }, aCid).catch(() => null)
+    console.log('    [E3诊断] B 打开会话后:', JSON.stringify(bDiag))
     const delivered = await pageB.waitForFunction(HAS_MSG_SCRIPT('断网期间消息'), null, { timeout: 30000 })
       .then(() => true)
       .catch(() => false)

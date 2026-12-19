@@ -123,6 +123,86 @@ export async function login(page, email, password) {
   await page.waitForSelector('text=开启新对话', { timeout: 20000 })
 }
 
+/** 服务端直查：某密码能否登录（用于验证改密是否真正落库） */
+export async function verifyPassword(email, password) {
+  try {
+    const res = await fetch(`${PB_URL}/api/collections/users/auth-with-password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identity: email, password }),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+/** 轮询某密码可登录（改密后异步生效） */
+export async function waitPasswordWorks(email, password, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await verifyPassword(email, password)) return true
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  return false
+}
+
+/**
+ * 通过 UI 修改密码（带验证与重试）：打开设置 → 修改密码 → 提交 → 服务端确认新密码可登录。
+ * 改密链路是整套跨端测试的地基，必须确保真正落库，不靠 UI 表面状态判断。
+ */
+export async function changePasswordViaUI(page, email, oldPwd, newPwd, { retries = 1 } = {}) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    if (attempt > 0) {
+      // 重试：重新打开设置
+      console.log(`    [改密] 第 ${attempt + 1} 次尝试（上次未落库）`)
+    }
+    await openSettingsData(page)
+    await page.getByRole('button', { name: '修改密码' }).click()
+    await page.getByPlaceholder('当前密码').fill(oldPwd)
+    await page.getByPlaceholder('新密码（至少 8 位）').fill(newPwd)
+    await page.getByPlaceholder('确认密码').fill(newPwd)
+    await page.getByRole('button', { name: '确定' }).last().click()
+    // 服务端确认：新密码可登录才算成功（异步生效，轮询）
+    if (await waitPasswordWorks(email, newPwd, 15000)) {
+      return true
+    }
+  }
+  return false
+}
+
+/** 服务端直改密码（测试前提操作：与真实改密等价——tokenKey 轮换 + hook 清空 conversations） */
+export async function serverChangePassword(email, oldPwd, newPwd) {
+  const admin = await (await fetch(`${PB_URL}/api/admins/auth-with-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ identity: 'admin@chatnext.test', password: 'Admin123456' }),
+  })).json()
+  const user = (await (await fetch(`${PB_URL}/api/collections/users/records?filter=${encodeURIComponent(`email = "${email}"`)}`, {
+    headers: { Authorization: `Bearer ${admin.token}` },
+  })).json()).items[0]
+  if (!user) return false
+  const res = await fetch(`${PB_URL}/api/collections/users/records/${user.id}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${admin.token}` },
+    body: JSON.stringify({ oldPassword: oldPwd, password: newPwd, passwordConfirm: newPwd }),
+  })
+  if (!res.ok) return false
+  return verifyPassword(email, newPwd)
+}
+
+/** 功能性判定：用某密码登录后仍停在登录页 → 密码错误被拒 */
+export async function loginRejected(page, email, password) {
+  await page.goto(`${PB_URL}/`, { waitUntil: 'domcontentloaded' })
+  await page.getByRole('tab', { name: '登录' }).click()
+  await page.getByLabel('邮箱', { exact: true }).fill(email)
+  await page.getByLabel('密码', { exact: true }).fill(password)
+  await page.getByRole('button', { name: '登录' }).click()
+  await page.waitForTimeout(2500)
+  const stillLogin = await page.locator('text=开启新对话').isVisible().catch(() => false)
+  return !stillLogin
+}
+
 /** 打开（已登录过的）页面并直接进入主界面 */
 export async function openApp(page) {
   await page.goto(`${PB_URL}/`, { waitUntil: 'domcontentloaded' })

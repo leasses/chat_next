@@ -174,8 +174,9 @@ cronAdd('cleanup-verifications', '0 * * * *', () => {
 // 同步引擎：改密即清空该用户全部 conversations（含密文文件）。
 //
 // PocketBase 的 auth token 签名密钥 = 集合级 secret + 记录级 tokenKey 拼接。
-// 改密码时 tokenKey 自动轮换，所有旧 token 验签失败 —— B 端任何 push 直接 401，
-// 到不了 hook。此 hook 只负责把 A 端改密后服务端的旧密文清掉。
+// 本部署实测（PB 0.22.10）：改密后 tokenKey 虽变化，但旧 token 不会立即失效，
+// 因此「其它设备靠 401 发现改密」不可靠；客户端改为靠「密文 crc 一致但解密失败」
+// 确定性检测密钥过期（见 syncEngine pullOne）。
 //
 // 不用 $app.truncateCollection（那是全集合截断，不区分 user）。
 // ---------------------------------------------------------------------------

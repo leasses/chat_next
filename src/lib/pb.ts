@@ -299,6 +299,25 @@ export async function deleteConversation(recordId: string): Promise<void> {
   await pb.collection('conversations').delete(recordId)
 }
 
+/**
+ * 当前 token 是否仍然有效（能读到自己的 auth 记录）。
+ * PB 0.22.10 改密后旧 token：读 conversations 降级为匿名 200 空列表，写被拒，
+ * 读 auth 记录直接 404 —— 这是区分「异地改密」与「全新账号/仅导入未推送」的
+ * 确定性信号（后者 token 完好、服务端确实没有数据）。
+ */
+export async function isTokenLive(): Promise<boolean> {
+  try {
+    const user = currentUser()
+    if (!user?.id) {
+      return false
+    }
+    await pb.collection('users').getOne(user.id)
+    return true
+  } catch {
+    return false
+  }
+}
+
 // ---------- secrets (API Key 密文) ----------
 
 export async function getSecretRecord(userId: string): Promise<SecretRecord | null> {
