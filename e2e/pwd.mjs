@@ -363,13 +363,12 @@ try {
       .then(() => true)
       .catch(() => false)
     report('P8 B 新密码重登后看到 A 同步的新数据', bSeesNew ? 'PASS' : 'FAIL', '')
+    // 无条件上报（原条件跳过会在全量压测下静默漏检）
     const bStale = await pageB.evaluate(async () => {
       const st = window.__ds_debug.get()
-      return st.sessions.filter((s) => !s.title).length === 0 ? true : null
-    }).catch(() => null)
-    if (bStale !== null) {
-      report('P8 B 本地未同步旧会话不残留（与服务端对账）', bStale ? 'PASS' : 'FAIL', '')
-    }
+      return st.sessions.filter((s) => !s.title).length === 0 ? true : false
+    }).catch(() => false)
+    report('P8 B 本地未同步旧会话不残留（与服务端对账）', bStale ? 'PASS' : 'FAIL', '')
   }
 
   // ---------- P9（同 cid 场景）：A 改密后用同一 cid 重推，B 凭旧密钥不能停留 ----------
