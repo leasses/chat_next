@@ -64,14 +64,20 @@ select:focus-visible {
 @keyframes motionDialogIn {
   from {
     opacity: 0;
-    transform: translateY(10px) scale(0.98);
+    transform: translateY(14px);
   }
 }
 
 @keyframes motionDialogOut {
   to {
     opacity: 0;
-    transform: translateY(6px) scale(0.99);
+    transform: translateY(8px);
+  }
+}
+
+@keyframes motionOverlayOut {
+  to {
+    opacity: 0;
   }
 }
 

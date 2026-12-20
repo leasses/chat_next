@@ -29,6 +29,11 @@ const getUploadRetryId = (messages: Message[], streaming: boolean) => {
 }
 import styles from './MessageList.module.css'
 
+/** 系统开启「减少动态效果」时跳过 JS 动画（与 motion.css 的媒体查询配套） */
+const prefersReducedMotion = () =>
+  typeof window !== 'undefined' &&
+  window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
 /** 距底部小于该值时视为在底部，流式内容增长时跟随 */
 const STICKY_THRESHOLD = 40
 const EMPTY_VERSIONS: MessageVersions = { ids: [], index: -1 }
@@ -56,6 +61,35 @@ export const MessageList = ({
     () => buildMessageVersions(session, previousVersions),
     [session, previousVersions]
   )
+  // FLIP：消息出现/消失/高度变化（如思考块折叠、分支切换）时，
+  // 已有消息平滑移动到新位置，而不是瞬间跳动
+  const flipPrev = useRef(new Map<string, DOMRect>())
+  useLayoutEffect(() => {
+    const el = contentRef.current
+    if (!el || prefersReducedMotion()) {
+      return
+    }
+    const items = Array.from(el.querySelectorAll<HTMLElement>('[data-msg-id]'))
+    const next = new Map<string, DOMRect>()
+    for (const item of items) {
+      const id = item.dataset.msgId ?? ''
+      const rect = item.getBoundingClientRect()
+      next.set(id, rect)
+      const prev = flipPrev.current.get(id)
+      if (prev) {
+        const dx = prev.left - rect.left
+        const dy = prev.top - rect.top
+        if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+          item.style.transition = 'none'
+          item.style.transform = `translate(${dx}px, ${dy}px)`
+          void item.offsetHeight // 强制 reflow，让起点生效
+          item.style.transition = `transform var(--motion-slow) var(--motion-ease)`
+          item.style.transform = ''
+        }
+      }
+    }
+    flipPrev.current = next
+  }, [messages])
   if (versions !== previousVersions) {
     setPreviousVersions(versions)
   }
@@ -148,28 +182,30 @@ export const MessageList = ({
           <div ref={contentRef} className={styles.column}>
             {messages.map((message, index) =>
               message.role === 'user' ? (
-                <UserMessage
-                  key={message.id}
-                  sessionId={session.id}
-                  message={message}
-                  retryUploadId={uploadRetryId}
-                  isFirst={index === 0}
-                  isLast={index === lastIndex || index === lastIndex - 1}
-                  busy={streaming}
-                  versions={versions.get(message.id) ?? EMPTY_VERSIONS}
-                  onSelectVersion={selectVersion}
-                />
+                <div key={message.id} data-msg-id={message.id}>
+                  <UserMessage
+                    sessionId={session.id}
+                    message={message}
+                    retryUploadId={uploadRetryId}
+                    isFirst={index === 0}
+                    isLast={index === lastIndex || index === lastIndex - 1}
+                    busy={streaming}
+                    versions={versions.get(message.id) ?? EMPTY_VERSIONS}
+                    onSelectVersion={selectVersion}
+                  />
+                </div>
               ) : (
-                <AssistantMessage
-                  key={message.id}
-                  sessionId={session.id}
-                  message={message}
-                  isLast={index === lastIndex}
-                  streaming={streaming && index === lastIndex}
-                  busy={streaming}
-                  versions={versions.get(message.id) ?? EMPTY_VERSIONS}
-                  onSelectVersion={selectVersion}
-                />
+                <div key={message.id} data-msg-id={message.id}>
+                  <AssistantMessage
+                    sessionId={session.id}
+                    message={message}
+                    isLast={index === lastIndex}
+                    streaming={streaming && index === lastIndex}
+                    busy={streaming}
+                    versions={versions.get(message.id) ?? EMPTY_VERSIONS}
+                    onSelectVersion={selectVersion}
+                  />
+                </div>
               )
             )}
           </div>

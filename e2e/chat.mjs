@@ -47,20 +47,21 @@ try {
   }
 
   // ---------- C2：换行 vs 发送 ----------
-  section('C2 快捷键：Enter 换行、Ctrl+Enter 发送')
+  section('C2 快捷键：Shift+Enter 换行、Enter 发送')
   {
     const ta = page.locator('textarea').first()
     await ta.fill('')
     await ta.type('第一行', { delay: 10 })
-    await page.keyboard.press('Enter')
+    await page.keyboard.press('Shift+Enter')
     await ta.type('第二行', { delay: 10 })
     const val = await ta.inputValue()
     const hasNewline = val.includes('\n')
-    await page.keyboard.press('Control+Enter')
+    // 回车发送（桌面端）：多行消息一起发出
+    await page.keyboard.press('Enter')
     await page.locator('[class*="column"] >> text=第二行').waitFor({ timeout: 15000 }).catch(() => {})
     const sent = await page.evaluate(LAST_USER_TEXT_SCRIPT)
-    report('C2 回车插入换行不发送', hasNewline ? 'PASS' : 'FAIL', `val=${JSON.stringify(val)}`)
-    report('C2 Ctrl+Enter 发送多行消息', sent.includes('第一行') && sent.includes('第二行') ? 'PASS' : 'FAIL', JSON.stringify(sent))
+    report('C2 Shift+Enter 插入换行不发送', hasNewline ? 'PASS' : 'FAIL', `val=${JSON.stringify(val)}`)
+    report('C2 Enter 发送多行消息', sent.includes('第一行') && sent.includes('第二行') ? 'PASS' : 'FAIL', JSON.stringify(sent))
   }
 
   // ---------- C3：多会话与切换 ----------
@@ -151,8 +152,8 @@ try {
     const before = await countMessages(page)
     const ta = page.locator('textarea').first()
     await ta.fill('防重复发送')
-    await page.keyboard.press('Control+Enter')
-    await page.keyboard.press('Control+Enter')
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Enter')
     await page.waitForTimeout(2500)
     const after = await countMessages(page)
     report('C6 快速重复发送被防抖', after - before <= 2 ? 'PASS' : 'FAIL', `${before}→${after}`)

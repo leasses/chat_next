@@ -152,8 +152,11 @@ try {
         sessionStorage.removeItem('chat-demo:master-key')
       })
       await page.evaluate(() => location.reload())
-      // 体验模式下点横幅进登录表单（等待邮箱输入框就绪）
-      if (await page.locator('text=点击前往登录').first().isVisible({ timeout: 8000 }).catch(() => false)) {
+      // 等就绪：横幅（体验模式）或登录表单先出现，再点横幅进表单
+      await page
+        .waitForSelector('text=点击前往登录, input[type="email"]', { timeout: 10000 })
+        .catch(() => {})
+      if (await page.locator('text=点击前往登录').first().isVisible().catch(() => false)) {
         await page.locator('text=点击前往登录').first().click()
         await page.waitForSelector('input[type="email"]', { timeout: 10000 })
       }

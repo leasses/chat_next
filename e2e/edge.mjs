@@ -62,7 +62,7 @@ try {
     mockOffline(pageA, true)
     const before = await countMessages(pageA)
     await pageA.locator('textarea').first().fill('断网期间消息')
-    await pageA.keyboard.press('Control+Enter')
+    await pageA.keyboard.press('Enter')
     await pageA.waitForTimeout(3000) // 断网期间：推送尝试失败并入重试队列
     const localHas = await countMessages(pageA) > before
     mockOffline(pageA, false)
@@ -179,7 +179,7 @@ try {
     await pageC.waitForTimeout(1000)
     for (let i = 0; i < 30; i++) {
       await pageC.locator('textarea').first().fill(`极限对话 ${(i + 1).toString().padStart(3, '0')}`)
-      await pageC.keyboard.press('Control+Enter')
+      await pageC.keyboard.press('Enter')
       await pageC.locator('[class*="column"] >> text=请求成功').last().waitFor({ timeout: 15000 })
     }
     const bases = await pageC.evaluate(() => window.__ds_debug.bases())

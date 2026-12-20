@@ -15,6 +15,16 @@
   }
 }
 
+/* 关闭退场：先平移动画播完再卸载（Modal.tsx 控制退场状态） */
+.overlay.exiting {
+  animation: motionOverlayOut var(--motion-base) ease forwards;
+  pointer-events: none;
+}
+
+.content.exiting {
+  animation: motionDialogOut var(--motion-slow) var(--motion-ease) forwards;
+}
+
 .content {
   display: flex;
   flex-direction: column;

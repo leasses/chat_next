@@ -35,3 +35,9 @@
   margin: 0 auto;
   padding-bottom: 24px;
 }
+
+/* 消息包裹层：内容出现/重挂载时淡入上移（配合 FLIP 的位移补偿不冲突——
+   入场只作用于新挂载项，FLIP 只在位移超阈值时写内联 transform） */
+.column > [data-msg-id] {
+  animation: motionMessageIn var(--motion-base) var(--motion-ease);
+}

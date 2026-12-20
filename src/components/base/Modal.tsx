@@ -1,5 +1,5 @@
 import clsx from 'clsx'
-import { useEffect, useId, useRef, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { useTranslate } from '../../i18n/index.js'
 import { IconCloseOutline16 } from './icons.js'
@@ -33,12 +33,23 @@ export const Modal = ({
   const titleId = useId()
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
+  // 退场态：关闭先播放平移动画，播完再通知父级卸载（busy 拒绝时复位）
+  const [exiting, setExiting] = useState(false)
+  const requestClose = () => {
+    if (exiting) {
+      return
+    }
+    setExiting(true)
+    window.setTimeout(() => onCloseRef.current(), 300)
+    // 父级因 busy 等条件拒绝关闭（弹窗仍挂载）时复位退场态
+    window.setTimeout(() => setExiting(false), 320)
+  }
   useEffect(() => {
     const token = {}
     openModals.push(token)
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && openModals.at(-1) === token) {
-        onCloseRef.current()
+        requestClose()
       }
     }
     document.addEventListener('keydown', onKeyDown)
@@ -50,11 +61,11 @@ export const Modal = ({
 
   return createPortal(
     <div
-      className={styles.overlay}
-      onMouseDown={(event) => event.target === event.currentTarget && onClose()}
+      className={clsx(styles.overlay, exiting && styles.exiting)}
+      onMouseDown={(event) => event.target === event.currentTarget && requestClose()}
     >
       <div
-        className={clsx(styles.content, className)}
+        className={clsx(styles.content, className, exiting && styles.exiting)}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -69,7 +80,7 @@ export const Modal = ({
               tone="primary"
               icon={<IconCloseOutline16 />}
               aria-label={t('close')}
-              onClick={onClose}
+              onClick={requestClose}
             />
           ) : null}
         </div>

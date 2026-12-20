@@ -185,10 +185,10 @@ const Input = ({ sessionId }: { sessionId: string | null }) => {
               return
             }
             /*
-             * 输入框支持换行：直接回车插入换行（交给浏览器默认行为），
-             * Ctrl/Cmd + Enter 才发送。移动端虚拟键盘上的「发送」键同样触发发送。
+             * 桌面端：直接回车发送，Shift+Enter 换行（插入换行交给浏览器默认行为）；
+             * 移动端：虚拟键盘「换行」键插入换行，发送只能点按钮。
              */
-            if (event.ctrlKey || event.metaKey) {
+            if (!isMobile && !event.shiftKey) {
               event.preventDefault()
               send()
             }

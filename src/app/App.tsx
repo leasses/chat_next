@@ -108,7 +108,7 @@ export const App = () => {
     <>
       <div ref={frameRef} className={styles.frame}>
         {authPhase === 'demo' ? <DemoBanner /> : null}
-        {isMobile ? <MobileSider /> : siderCollapsed ? null : <Sider />}
+        {isMobile ? <MobileSider /> : <Sider collapsed={siderCollapsed} />}
         <main className={styles.main}>
           {saveError ? (
             <div className={styles.saveError} role="alert">

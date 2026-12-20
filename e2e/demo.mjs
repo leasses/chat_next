@@ -62,7 +62,7 @@ try {
   section('D3 云空登录：体验数据原样保留')
   {
     await page.locator('text=点击前往登录').first().click()
-    await page.waitForSelector('text=登录', { timeout: 10000 })
+    await page.waitForSelector('input[type="email"]', { timeout: 10000 })
     // banner 点击后已在登录表单：不要 goto（会重置回 demo），直接填
     await page.getByLabel('邮箱', { exact: true }).fill(email)
     await page.getByLabel('密码', { exact: true }).fill(password)

@@ -8,6 +8,19 @@
   padding: 6px 12px 0;
   border-right: 1px solid var(--dsw-alias-border-l1);
   background-color: var(--dsw-specific-sidebar-fill);
+  /* 收起/展开平移动画（宽度 + 内边距一起过渡） */
+  transition:
+    width var(--motion-slow) var(--motion-ease),
+    padding-inline var(--motion-slow) var(--motion-ease),
+    border-color var(--motion-slow) ease;
+  overflow: hidden;
+}
+
+.sider.collapsed {
+  width: 0;
+  padding-left: 0;
+  padding-right: 0;
+  border-right-color: transparent;
 }
 
 .top {

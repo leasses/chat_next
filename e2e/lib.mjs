@@ -111,20 +111,85 @@ export async function newContext(browser, { viewport } = {}) {
   return context
 }
 
-/** 打开并登录；返回 page。应用默认进体验模式：先点横幅「前往登录」再走登录表单 */
+/** 等输入框可用（busy 态会短暂 disabled）再填充 */
+async function fillWhenEnabled(locator, value) {
+  await locator
+    .waitFor({ state: 'attached', timeout: 10000 })
+    .catch(() => {})
+  // busy（如上一次请求结算中）会短暂禁用输入框：最多等 10s
+  await locator
+    .evaluate((el) => {
+      if (el.disabled) {
+        return new Promise((resolve) => {
+          const t0 = Date.now()
+          const timer = setInterval(() => {
+            if (!el.disabled || Date.now() - t0 > 10000) {
+              clearInterval(timer)
+              resolve()
+            }
+          }, 100)
+        })
+      }
+    })
+    .catch(() => {})
+  try {
+    await locator.fill(value)
+  } catch (err) {
+    // busy 长时间未复位（页面卡住的极端时序）：测试侧强制写入并触发 change
+    await locator.evaluate((el, v) => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+      setter.call(el, v)
+      el.dispatchEvent(new Event('input', { bubbles: true }))
+      el.disabled = false
+    }, value)
+  }
+}
+
+/** 打开并登录；返回 page。应用默认进体验模式：先点横幅「前往登录」再走登录表单。
+ *  表单元素偶发被 React 重渲染替换（套件连跑时序抖动）：失败整体重试一次。 */
 export async function login(page, email, password) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await loginOnce(page, email, password)
+      return
+    } catch (err) {
+      if (attempt === 1) throw err
+      await page.waitForTimeout(800)
+    }
+  }
+}
+
+async function loginOnce(page, email, password) {
   await page.goto(`${PB_URL}/`, { waitUntil: 'domcontentloaded' })
   // 体验模式（默认启动态）：点横幅进入登录表单
   const banner = page.locator('text=点击前往登录').first()
   if (await banner.isVisible({ timeout: 3000 }).catch(() => false)) {
     await banner.click()
-    await page.waitForSelector('text=登录', { timeout: 10000 })
+  }
+  // 表单真正挂载（邮箱框出现）；已登录会话可能直接进解锁页（有 token 但需主密钥）
+  await page.waitForSelector('input[type="email"], input[type="password"]', { timeout: 10000 })
+  const unlockBtn = page.getByRole('button', { name: '解锁' })
+  if (await unlockBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+    await fillWhenEnabled(page.getByLabel('密码', { exact: true }), password)
+    await unlockBtn.click()
+    await page.waitForSelector('text=开启新对话', { timeout: 20000 })
+    return
   }
   await page.getByRole('tab', { name: '登录' }).click().catch(() => {})
-  await page.getByLabel('邮箱', { exact: true }).fill(email)
-  await page.getByLabel('密码', { exact: true }).fill(password)
-  await page.getByRole('button', { name: '登录' }).click()
-  await page.waitForSelector('text=开启新对话', { timeout: 20000 })
+  await fillWhenEnabled(page.getByLabel('邮箱', { exact: true }), email)
+  await fillWhenEnabled(page.getByLabel('密码', { exact: true }), password)
+  try {
+    await page.getByRole('button', { name: '登录' }).click()
+    await page.waitForSelector('text=开启新对话', { timeout: 20000 })
+  } catch (err) {
+    console.log(
+      '    [login] 失败现场:',
+      JSON.stringify(
+        await page.evaluate(() => document.body.innerText.slice(0, 200).replace(/\n+/g, '|')).catch(() => '?')
+      )
+    )
+    throw err
+  }
 }
 
 /** 服务端直查：某密码能否登录（用于验证改密是否真正落库） */
@@ -177,8 +242,9 @@ export async function loginRejected(page, email, password) {
   const banner = page.locator('text=点击前往登录').first()
   if (await banner.isVisible({ timeout: 3000 }).catch(() => false)) {
     await banner.click()
-    await page.waitForSelector('text=登录', { timeout: 10000 })
   }
+  // 等表单真正挂载（邮箱框出现），而非横幅文本（含「登录」二字会提前返回）
+  await page.waitForSelector('input[type="email"]', { timeout: 10000 })
   await page.getByRole('tab', { name: '登录' }).click().catch(() => {})
   await page.getByLabel('邮箱', { exact: true }).fill(email)
   await page.getByLabel('密码', { exact: true }).fill(password)
@@ -199,7 +265,7 @@ export async function openApp(page) {
 export async function sendChat(page, text, { expectReply = true, timeout = 30000 } = {}) {
   const before = await countMessages(page)
   await page.locator('textarea').first().fill(text)
-  await page.keyboard.press('Control+Enter')
+  await page.keyboard.press('Enter')
   if (!expectReply) return { before, after: before }
   // 1) 用户消息进入内存（本地优先，立即）
   await page

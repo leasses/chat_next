@@ -12,6 +12,8 @@
   border: 1px solid var(--dsw-alias-border-l2-darkmode-thin);
   background: var(--dsw-specific-input-major);
   overflow: hidden;
+  /* 与对话内容之间留出呼吸空间 */
+  margin-top: 10px;
 }
 
 .session {

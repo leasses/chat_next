@@ -130,7 +130,9 @@ try {
   {
     if (await pageB.locator('text=开启新对话').isVisible().catch(() => false)) {
       await pageB.evaluate(() => { localStorage.removeItem('pocketbase_auth'); location.reload() })
-      await pageB.waitForSelector('text=登录', { timeout: 10000 })
+      // 撤 token 后回到体验模式：横幅先出现，点它进登录表单
+      await pageB.waitForSelector('text=点击前往登录', { timeout: 10000 })
+      await pageB.locator('text=点击前往登录').first().click()
     }
     const oldRejected = await loginRejected(pageB, email, oldPassword)
     report('P3 旧密码登不进（功能性判定）', oldRejected ? 'PASS' : 'FAIL', '')
@@ -343,10 +345,18 @@ try {
     await configureMockProvider(pageA)
     await sendChat(pageA, 'P8-A改密后同步的消息')
     await pageA.waitForFunction(() => window.__ds_debug.sync.pending === 0, null, { timeout: 30000 }).catch(() => {})
-    // B 重开：无主密钥（关闭状态）→ 直接登录页（token 已失效）
+    // B 重开：无主密钥（关闭状态）→ 登录页或体验模式（横幅）
     await pageB.evaluate(() => location.reload())
+    await pageB
+      .waitForSelector('text=点击前往登录, input[type="email"], input[type="password"]', { timeout: 20000 })
+      .then(() => true)
+      .catch(() => false)
+    if (await pageB.locator('text=点击前往登录').first().isVisible().catch(() => false)) {
+      await pageB.locator('text=点击前往登录').first().click()
+      await pageB.waitForSelector('input[type="email"]', { timeout: 10000 })
+    }
     const bOnLogin = await pageB
-      .waitForSelector('text=登录', { timeout: 20000 })
+      .waitForSelector('input[type="email"], input[type="password"]', { timeout: 20000 })
       .then(() => true)
       .catch(() => false)
     report('P8 B 重开落到登录页（无主密钥的旧端不能直接进入）', bOnLogin ? 'PASS' : 'FAIL', '')
