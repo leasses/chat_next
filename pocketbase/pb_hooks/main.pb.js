@@ -42,8 +42,10 @@ routerAdd('POST', '/api/verify/request', (c) => {
 
   const recent = dao.findRecordsByFilter('verifications', 'email = {:email}', '-created', 1, 0, { email })
   if (recent.length > 0) {
-    const last = new Date(recent[0].getString('created')).getTime()
-    if (now - last < RESEND_INTERVAL) {
+    // PB 日期字段存为 "2026-12-22 16:38:23.213Z"（空格分隔），goja 的
+    // new Date() 不解析该格式（返回 NaN）——替换成 T 分隔再解析
+    const last = Date.parse(String(recent[0].getString('created')).replace(' ', 'T'))
+    if (!Number.isNaN(last) && now - last < RESEND_INTERVAL) {
       throw new BadRequestError('请求过于频繁，请稍后再试')
     }
     const today = dao.findRecordsByFilter(
@@ -143,7 +145,7 @@ onRecordBeforeCreateRequest((e) => {
   for (let i = 0; i < candidates.length; i++) {
     const rec = candidates[i]
     if (rec.getString('code_hash') !== hash) continue
-    if (new Date(rec.getString('expires')).getTime() < now) continue
+    if (Date.parse(String(rec.getString('expires')).replace(' ', 'T')) < now) continue
     matched = rec
     break
   }

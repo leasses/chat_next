@@ -246,6 +246,18 @@ scp -r pocketbase/pb_public/* user@server:/opt/chat-demo/pocketbase/pb_public/
 
 无需重启，静态文件即时生效。
 
+## 旧库直接部署（服务器已有数据库）
+
+结构已兼容（cipher 为文件字段、会话密文以文件存储绕开文本 1M 限制），
+**只部署 pb_public + pb_hooks + pocketbase 可执行文件即可**：
+
+- **不要**把仓库的 `pb_migrations/` 目录拷到服务器：旧库的迁移记录是旧文件名，
+  PB 启动时会重跑仓库迁移 → `UNIQUE constraint failed` 崩溃；
+- 部署前跑一次兼容性检查：`node scripts/check-db-compat.mjs`（只读不改动）；
+- 验证：`curl http://host/api/health` 应为 200，登录一个老账号后云端会话正常拉取。
+
+后端钩子更新（改 pb_hooks）时需重启 PocketBase。
+
 ## 注意事项
 
 - **超管账号只在 `/_/` 后台用**，前端用户走 `users` 集合，两者独立。

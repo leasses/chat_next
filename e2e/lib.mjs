@@ -27,7 +27,7 @@ export const PB_ADMIN_PASSWORD = process.env.PB_ADMIN_PASSWORD || 'Admin123456'
 export const MOCK_API = process.env.MOCK_API || 'http://127.0.0.1:8099'
 export const MOCK_MODEL = process.env.MOCK_MODEL || 'test'
 export const MOCK_KEY = process.env.MOCK_KEY || 'sk-test'
-export const APP_NAME = 'Acme' // $app.settings().meta.appName（hook 里拼验证码 hash）
+export const APP_NAME = process.env.APP_NAME || 'ChatNext' // $app.settings().meta.appName（hook 里拼验证码 hash）
 export const OUT_DIR = process.env.E2E_OUT || 'e2e/out'
 
 /** 失败/通过用例收集器 */
@@ -221,7 +221,7 @@ export async function serverChangePassword(email, oldPwd, newPwd) {
   const admin = await (await fetch(`${PB_URL}/api/admins/auth-with-password`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ identity: 'admin@chatnext.test', password: 'Admin123456' }),
+    body: JSON.stringify({ identity: PB_ADMIN_EMAIL, password: PB_ADMIN_PASSWORD }),
   })).json()
   const user = (await (await fetch(`${PB_URL}/api/collections/users/records?filter=${encodeURIComponent(`email = "${email}"`)}`, {
     headers: { Authorization: `Bearer ${admin.token}` },

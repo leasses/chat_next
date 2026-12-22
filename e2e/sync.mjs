@@ -238,6 +238,11 @@ try {
       .then(() => true)
       .catch(() => false)
     const bSyncMs = Date.now() - syncStart
+    // 等 B 的同步队列排空再计量（realtime 驱动的尾部拉取可能触发
+    // 基线重建竞态——full pull 进行中收到更新会重拉整段，属已知观察项）
+    await pageB
+      .waitForFunction(() => window.__ds_debug.sync.pending === 0, null, { timeout: 30000 })
+      .catch(() => {})
     const aUpload = trafficA.upload - upBefore
     const aDownload = trafficA.download - downBefore
     const bTail = trafficB.download - bBefore - bFullPull

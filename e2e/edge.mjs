@@ -7,7 +7,7 @@ import {
   PB_URL, registerUser, newContext, login, openApp, report, section, results,
   ensureOut, adminToken, db, sendChat, countMessages, syncInfo,
   openSessionByTitle, mockOffline, corruptBase, sessionTitles,
-  configureMockProvider, HAS_MSG_SCRIPT,
+  configureMockProvider, HAS_MSG_SCRIPT, APP_NAME,
 } from './lib.mjs'
 
 const browser = await chromium.launch()
@@ -199,7 +199,7 @@ try {
     // 直接插入一条 1 分钟内的验证码记录（模拟刚发过码），API 应拒绝重发
     const code = '000000'
     const { createHash } = await import('node:crypto')
-    const hash = createHash('sha256').update(`${email2}:${code}:Acme`).digest('hex')
+    const hash = createHash('sha256').update(`${email2}:${code}:${APP_NAME}`).digest('hex')
     await db('verifications', {
       email: email2,
       code_hash: hash,
@@ -227,8 +227,8 @@ try {
     })
     report(
       'E8 60 秒内重发被限流',
-      resent.status === 400 || resent.status === 500 ? 'PASS' : 'FAIL',
-      `HTTP ${resent.status}（500 为服务端邮件配置缺失时的表现，属环境限制；应返回 400）`
+      resent.status === 400 ? 'PASS' : 'FAIL',
+      `HTTP ${resent.status}（限流在发信前触发，确定性 400；500 说明限流未生效）`
     )
     report('E8 非法邮箱被拒', bad.status === 400 ? 'PASS' : 'FAIL', `HTTP ${bad.status}`)
     report('E8 错误验证码注册被拒', badReg.status !== 200 || user ? 'PASS' : 'FAIL', `HTTP ${badReg.status} user=${!!user}`)
